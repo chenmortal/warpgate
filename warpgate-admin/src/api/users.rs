@@ -1,4 +1,3 @@
-use poem::http::StatusCode;
 use poem_openapi::param::Path;
 use poem_openapi::payload::Json;
 use poem_openapi::{ApiResponse, Object, OpenApi};
@@ -9,18 +8,16 @@ use time::OffsetDateTime;
 use tracing::warn;
 use uuid::Uuid;
 use warpgate_common::{
-    AdminPermission, AdminRole as AdminRoleConfig, User as UserConfig,
+    AdminPermission, AdminRole as AdminRoleConfig, RoleId, User as UserConfig, UserId,
     UserRequireCredentialsPolicy, WarpgateError,
 };
 use warpgate_common_http::errors::{bad_request, invalid_field};
-use warpgate_core::State;
+use warpgate_core::SessionsFilter;
 use warpgate_core::logging::{AuditEvent, format_related_ids};
-use warpgate_db_entities::{
-    AdminRole, Role, User, UserAdminRoleAssignment, UserRoleAssignment, UserSession,
-};
+use warpgate_core::resources::audit;
+use warpgate_db_entities::{AdminRole, Role, User, UserAdminRoleAssignment, UserRoleAssignment};
 
-use super::{AdminContext, ClusterOrAdminContext};
-use crate::api::cluster_proxy::fan_out_to_peers_expecting;
+use super::{AdminContext, guard_user_mutation};
 use crate::api::common::case_insensitive_search;
 
 #[derive(Object)]
@@ -110,7 +107,7 @@ impl ListApi {
         }
 
         let values = User::ActiveModel {
-            id: Set(Uuid::new_v4()),
+            id: Set(UserId(Uuid::new_v4())),
             username: Set(body.username.clone()),
             credential_policy: Set(serde_json::to_value(
                 admin.parameters().await?.default_credential_policy()?,
@@ -120,32 +117,43 @@ impl ListApi {
             ldap_server_id: Set(None),
             ldap_object_uuid: Set(None),
             allowed_ip_ranges: Set(serde_json::Value::Null),
+            ..Default::default()
         };
 
         let user = values.insert(db).await.map_err(WarpgateError::from)?;
-        let default_roles = Role::Entity::grant_default_roles(db, user.id).await?;
-
-        AuditEvent::UserCreated {
-            user_id: user.id,
-            username: user.username.clone(),
-            actor_user_id: admin.auth.user_id(),
-        }
-        .emit();
-
-        for role in default_roles {
-            AuditEvent::AccessRoleGranted {
-                grantee_id: user.id,
-                grantee_username: user.username.clone(),
-                role_id: role.id,
-                role_name: role.name,
-                actor_user_id: admin.auth.user_id(),
-                related_access_roles: format_related_ids(&[role.id]),
-            }
-            .emit();
-        }
+        on_user_created(db, &user, admin.auth.user_id()).await?;
 
         Ok(CreateUserResponse::Created(Json(user.try_into()?)))
     }
+}
+
+pub(crate) async fn on_user_created(
+    db: &sea_orm::DatabaseConnection,
+    user: &User::Model,
+    actor_user_id: UserId,
+) -> Result<(), WarpgateError> {
+    let default_roles = Role::Entity::grant_default_roles(db, user.id).await?;
+
+    AuditEvent::UserCreated {
+        user_id: user.id,
+        username: user.username.clone(),
+        actor_user_id,
+    }
+    .emit();
+
+    for role in default_roles {
+        AuditEvent::AccessRoleGranted {
+            grantee_id: user.id,
+            grantee_username: user.username.clone(),
+            role_id: role.id,
+            role_name: role.name,
+            expires_at: None,
+            actor_user_id,
+            related_access_roles: format_related_ids(&[role.id]),
+        }
+        .emit();
+    }
+    Ok(())
 }
 
 #[derive(ApiResponse)]
@@ -173,9 +181,9 @@ enum UpdateUserResponse {
 async fn username_taken(
     db: &sea_orm::DatabaseConnection,
     username: &str,
-    excluding: Option<Uuid>,
+    excluding: Option<UserId>,
 ) -> Result<bool, WarpgateError> {
-    let mut query = User::Entity::find().filter(User::Entity::username_eq_ci(username));
+    let mut query = User::Entity::find_by_username(username);
     if let Some(id) = excluding {
         query = query.filter(User::Column::Id.ne(id));
     }
@@ -225,7 +233,7 @@ impl DetailApi {
     async fn api_get_user(
         &self,
         admin: AdminContext,
-        id: Path<Uuid>,
+        id: Path<UserId>,
     ) -> Result<GetUserResponse, WarpgateError> {
         let db = &admin.services().db;
 
@@ -236,12 +244,17 @@ impl DetailApi {
         Ok(GetUserResponse::Ok(Json(user.try_into()?)))
     }
 
-    #[oai(path = "/users/:id", method = "put", operation_id = "update_user")]
+    #[oai(
+        path = "/users/:id",
+        method = "put",
+        operation_id = "update_user",
+        transform = "guard_user_mutation"
+    )]
     async fn api_update_user(
         &self,
         admin: AdminContext,
         body: Json<UserDataRequest>,
-        id: Path<Uuid>,
+        id: Path<UserId>,
     ) -> Result<UpdateUserResponse, WarpgateError> {
         admin.require(AdminPermission::UsersEdit)?;
 
@@ -266,20 +279,35 @@ impl DetailApi {
             )));
         }
 
-        let mut model: User::ActiveModel = user.into();
+        let allowed_ip_ranges = match body.allowed_ip_ranges.clone() {
+            Some(ranges) => match User::parse_allowed_ip_ranges(ranges) {
+                Ok(ranges) => {
+                    serde_json::to_value(ranges.iter().map(ToString::to_string).collect::<Vec<_>>())
+                        .map_err(WarpgateError::from)?
+                }
+                Err(WarpgateError::InvalidNetworkAddress(range)) => {
+                    return Ok(UpdateUserResponse::BadRequest(invalid_field(
+                        "allowed_ip_ranges",
+                        &format!("not a valid IP network: {range}"),
+                    )));
+                }
+                Err(error) => return Err(error),
+            },
+            None => serde_json::Value::Null,
+        };
+
+        let credential_policy =
+            serde_json::to_value(body.credential_policy.clone()).map_err(WarpgateError::from)?;
+
+        let mut model: User::ActiveModel = user.clone().into();
 
         model.username = Set(body.username.clone());
         model.description = Set(body.description.clone().unwrap_or_default());
-        model.credential_policy =
-            Set(serde_json::to_value(body.credential_policy.clone())
-                .map_err(WarpgateError::from)?);
+        model.credential_policy = Set(credential_policy);
         model.rate_limit_bytes_per_second = Set(body.rate_limit_bytes_per_second.map(i64::from));
-        model.allowed_ip_ranges = Set(match body.allowed_ip_ranges.clone() {
-            Some(ranges) => serde_json::to_value(ranges.into_iter().collect::<Vec<_>>())
-                .map_err(WarpgateError::from)?,
-            None => serde_json::Value::Null,
-        });
-        let user = model.update(db).await?;
+        model.allowed_ip_ranges = Set(allowed_ip_ranges);
+        let updated = model.update(db).await?;
+        audit::updated(db, admin.changed_by(), &user, &updated).await;
 
         warpgate_core::rate_limiting::apply_new_rate_limits(
             &admin.services().rate_limiter_registry,
@@ -287,35 +315,32 @@ impl DetailApi {
         )
         .await?;
 
-        Ok(UpdateUserResponse::Ok(Json(user.try_into()?)))
+        Ok(UpdateUserResponse::Ok(Json(updated.try_into()?)))
     }
 
-    #[oai(path = "/users/:id", method = "delete", operation_id = "delete_user")]
+    #[oai(
+        path = "/users/:id",
+        method = "delete",
+        operation_id = "delete_user",
+        transform = "guard_user_mutation"
+    )]
     async fn api_delete_user(
         &self,
-        admin: ClusterOrAdminContext,
-        id: Path<Uuid>,
-        req: &poem::Request,
+        admin: AdminContext,
+        id: Path<UserId>,
     ) -> Result<DeleteUserResponse, WarpgateError> {
         admin.require(AdminPermission::UsersDelete)?;
 
         let db = &admin.services().db;
 
-        let close_live_sessions = State::close_local_sessions(&admin.services().state, |s| {
-            s.user_info.as_ref().is_some_and(|u| u.id == id.0)
-        });
-        if admin.is_intra_cluster_request() {
-            close_live_sessions.await;
-            return Ok(DeleteUserResponse::Deleted);
-        }
-
         let Some(user) = User::Entity::find_by_id(id.0).one(db).await? else {
             return Ok(DeleteUserResponse::NotFound);
         };
 
-        // kill DB sessions before killing handles to avoid a race
-        UserSession::revoke_all_for_user(db, user.id).await?;
-        close_live_sessions.await;
+        admin
+            .services()
+            .close_sessions(SessionsFilter::User { user_id: user.id })
+            .await?;
 
         UserRoleAssignment::Entity::delete_many()
             .filter(UserRoleAssignment::Column::UserId.eq(user.id))
@@ -336,23 +361,19 @@ impl DetailApi {
 
         user.delete(db).await?;
 
-        for (node, status) in fan_out_to_peers_expecting(&admin, req, StatusCode::NO_CONTENT).await
-        {
-            warn!(%node, %status, "Failed to close the user's sessions on a cluster node");
-        }
-
         Ok(DeleteUserResponse::Deleted)
     }
 
     #[oai(
         path = "/users/:id/ldap-link/unlink",
         method = "post",
-        operation_id = "unlink_user_from_ldap"
+        operation_id = "unlink_user_from_ldap",
+        transform = "guard_user_mutation"
     )]
     async fn api_unlink_user_from_ldap(
         &self,
         admin: AdminContext,
-        id: Path<Uuid>,
+        id: Path<UserId>,
     ) -> Result<UnlinkUserFromLdapResponse, WarpgateError> {
         admin.require(AdminPermission::UsersEdit)?;
 
@@ -372,6 +393,7 @@ impl DetailApi {
         model.ldap_server_id = Set(None);
         model.ldap_object_uuid = Set(None);
         let user = model.update(db).await?;
+        audit_ldap_link(&admin, &user);
 
         Ok(UnlinkUserFromLdapResponse::Ok(Json(user.try_into()?)))
     }
@@ -379,12 +401,13 @@ impl DetailApi {
     #[oai(
         path = "/users/:id/ldap-link/auto-link",
         method = "post",
-        operation_id = "auto_link_user_to_ldap"
+        operation_id = "auto_link_user_to_ldap",
+        transform = "guard_user_mutation"
     )]
     async fn api_auto_link_user_to_ldap(
         &self,
         admin: AdminContext,
-        id: Path<Uuid>,
+        id: Path<UserId>,
     ) -> Result<AutoLinkUserToLdapResponse, WarpgateError> {
         use warpgate_db_entities::LdapServer;
 
@@ -417,8 +440,9 @@ impl DetailApi {
         let mut ldap_server_id = None;
         let mut ldap_object_uuid = None;
 
+        let crypto_level = super::ldap_servers::ldap_crypto_level(&admin).await?;
         for ldap_server in ldap_servers {
-            let ldap_config = warpgate_ldap::LdapConfig::try_from(&ldap_server)?;
+            let ldap_config = ldap_server.ldap_config(crypto_level)?;
 
             match warpgate_ldap::find_user_by_username(&ldap_config, username).await {
                 Ok(Some(ldap_user)) => {
@@ -435,7 +459,7 @@ impl DetailApi {
 
         if ldap_server_id.is_none() {
             return Ok(AutoLinkUserToLdapResponse::BadRequest(bad_request(
-                format!("No LDAP user found with username: {username}",),
+                format!("No LDAP user found with username: {username}"),
             )));
         }
 
@@ -443,9 +467,20 @@ impl DetailApi {
         model.ldap_server_id = Set(ldap_server_id);
         model.ldap_object_uuid = Set(ldap_object_uuid);
         let user = model.update(db).await?;
+        audit_ldap_link(&admin, &user);
 
         Ok(AutoLinkUserToLdapResponse::Ok(Json(user.try_into()?)))
     }
+}
+
+fn audit_ldap_link(admin: &AdminContext, user: &User::Model) {
+    AuditEvent::UserLdapLinkChanged {
+        user_id: user.id,
+        username: user.username.clone(),
+        ldap_server_id: user.ldap_server_id,
+        actor_user_id: admin.auth.user_id(),
+    }
+    .emit();
 }
 
 // ========== User Role Assignment DTOs ==========
@@ -454,7 +489,7 @@ impl DetailApi {
 #[derive(Object, Clone, Debug)]
 struct UserRoleAssignmentResponse {
     /// Role ID
-    id: Uuid,
+    id: RoleId,
     /// Role name
     name: String,
     /// Role description
@@ -467,6 +502,8 @@ struct UserRoleAssignmentResponse {
     is_expired: bool,
     /// Whether this assignment is currently active (not expired, not revoked)
     is_active: bool,
+    /// Mapped IdP group(s) seen in the last SSO login that activated this role assignment
+    sso_groups: Vec<String>,
 }
 
 /// Request to add a user role with optional expiry
@@ -565,6 +602,7 @@ fn build_assignment_response(
         expires_at: assignment.expires_at,
         is_expired: assignment.expired(),
         is_active: assignment.active(),
+        sso_groups: assignment.active_sso_groups().cloned().collect(),
     }
 }
 
@@ -579,7 +617,7 @@ impl RolesApi {
     async fn api_get_user_roles(
         &self,
         admin: AdminContext,
-        id: Path<Uuid>,
+        id: Path<UserId>,
     ) -> Result<GetUserRolesResponse, WarpgateError> {
         let db = &admin.services().db;
 
@@ -612,8 +650,8 @@ impl RolesApi {
     async fn api_get_user_role(
         &self,
         admin: AdminContext,
-        id: Path<Uuid>,
-        role_id: Path<Uuid>,
+        id: Path<UserId>,
+        role_id: Path<RoleId>,
     ) -> Result<GetUserRoleResponse, WarpgateError> {
         let db = &admin.services().db;
 
@@ -640,13 +678,14 @@ impl RolesApi {
     #[oai(
         path = "/users/:id/roles/:role_id",
         method = "post",
-        operation_id = "add_user_role"
+        operation_id = "add_user_role",
+        transform = "guard_user_mutation"
     )]
     async fn api_add_user_role(
         &self,
         admin: AdminContext,
-        id: Path<Uuid>,
-        role_id: Path<Uuid>,
+        id: Path<UserId>,
+        role_id: Path<RoleId>,
         body: Json<Option<AddUserRoleRequest>>,
     ) -> Result<AddUserRoleResponse, WarpgateError> {
         admin.require(AdminPermission::AccessRolesAssign)?;
@@ -670,6 +709,8 @@ impl RolesApi {
             grantee_username: grantee.username.clone(),
             role_id: role.id,
             role_name: role.name.clone(),
+            // The stored expiry. A re-grant of an active assignment keeps the old one
+            expires_at: assignment.expires_at,
             actor_user_id: admin.auth.user_id(),
             related_access_roles: format_related_ids(&[role.id]),
         }
@@ -684,13 +725,14 @@ impl RolesApi {
     #[oai(
         path = "/users/:id/roles/:role_id",
         method = "delete",
-        operation_id = "delete_user_role"
+        operation_id = "delete_user_role",
+        transform = "guard_user_mutation"
     )]
     async fn api_delete_user_role(
         &self,
         admin: AdminContext,
-        id: Path<Uuid>,
-        role_id: Path<Uuid>,
+        id: Path<UserId>,
+        role_id: Path<RoleId>,
     ) -> Result<DeleteUserRoleResponse, WarpgateError> {
         admin.require(AdminPermission::AccessRolesAssign)?;
 
@@ -713,11 +755,7 @@ impl RolesApi {
             return Ok(DeleteUserRoleResponse::NotFound);
         };
 
-        // Soft delete - set revoked_at
-        let now = OffsetDateTime::now_utc();
-        let mut model: UserRoleAssignment::ActiveModel = model.into();
-        model.revoked_at = Set(Some(now));
-        model.update(db).await?;
+        model.revoked().update(db).await?;
 
         AuditEvent::AccessRoleRevoked {
             grantee_id: grantee.id,
@@ -729,19 +767,26 @@ impl RolesApi {
         }
         .emit();
 
+        // Sessions this role admitted end now rather than at the next sweep.
+        admin
+            .services()
+            .close_sessions_without_role_access()
+            .await?;
+
         Ok(DeleteUserRoleResponse::Deleted)
     }
 
     #[oai(
         path = "/users/:id/roles/:role_id",
         method = "put",
-        operation_id = "update_user_role"
+        operation_id = "update_user_role",
+        transform = "guard_user_mutation"
     )]
     async fn api_update_user_role(
         &self,
         admin: AdminContext,
-        id: Path<Uuid>,
-        role_id: Path<Uuid>,
+        id: Path<UserId>,
+        role_id: Path<RoleId>,
         body: Json<UpdateUserRoleRequest>,
     ) -> Result<UpdateUserRoleResponse, WarpgateError> {
         admin.require(AdminPermission::AccessRolesAssign)?;
@@ -761,11 +806,23 @@ impl RolesApi {
             return Ok(UpdateUserRoleResponse::NotFound);
         };
 
-        let mut model: UserRoleAssignment::ActiveModel = assignment.into();
-        model.expires_at = Set(body.expires_at);
-        // If renewing an expired role, clear revoked_at
-        model.revoked_at = Set(None);
-        let updated = model.update(db).await?;
+        let Some(grantee) = User::Entity::find_by_id(id.0).one(db).await? else {
+            return Ok(UpdateUserRoleResponse::NotFound);
+        };
+
+        let revocation_cleared = assignment.revoked_at.is_some();
+        let updated = assignment.renewed(body.expires_at).update(db).await?;
+
+        AuditEvent::AccessRoleExpiryChanged {
+            grantee_id: grantee.id,
+            grantee_username: grantee.username,
+            role_id: role.id,
+            role_name: role.name.clone(),
+            expires_at: updated.expires_at,
+            revocation_cleared,
+            actor_user_id: admin.auth.user_id(),
+        }
+        .emit();
 
         Ok(UpdateUserRoleResponse::Ok(Json(build_assignment_response(
             &updated, &role,
@@ -780,7 +837,7 @@ impl RolesApi {
     async fn api_get_user_admin_roles(
         &self,
         admin: AdminContext,
-        id: Path<Uuid>,
+        id: Path<UserId>,
     ) -> Result<GetUserAdminRolesResponse, WarpgateError> {
         let db = &admin.services().db;
 
@@ -802,12 +859,13 @@ impl RolesApi {
     #[oai(
         path = "/users/:id/admin-roles/:role_id",
         method = "post",
-        operation_id = "add_user_admin_role"
+        operation_id = "add_user_admin_role",
+        transform = "guard_user_mutation"
     )]
     async fn api_add_user_admin_role(
         &self,
         admin: AdminContext,
-        id: Path<Uuid>,
+        id: Path<UserId>,
         role_id: Path<Uuid>,
     ) -> Result<AddUserAdminRoleResponse, WarpgateError> {
         admin.require(AdminPermission::AdminRolesManage)?;
@@ -858,12 +916,13 @@ impl RolesApi {
     #[oai(
         path = "/users/:id/admin-roles/:role_id",
         method = "delete",
-        operation_id = "delete_user_admin_role"
+        operation_id = "delete_user_admin_role",
+        transform = "guard_user_mutation"
     )]
     async fn api_delete_user_admin_role(
         &self,
         admin: AdminContext,
-        id: Path<Uuid>,
+        id: Path<UserId>,
         role_id: Path<Uuid>,
     ) -> Result<DeleteUserAdminRoleResponse, WarpgateError> {
         admin.require(AdminPermission::AdminRolesManage)?;

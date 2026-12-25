@@ -1,16 +1,12 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use sea_orm::sea_query::IntoCondition;
-use sea_orm::{EntityTrait, QueryFilter};
 use tokio::sync::Mutex;
 use tracing::warn;
 use warpgate_common::auth::{ApprovalKind, RememberApprovalBy};
-use warpgate_common::{UserSessionId, WarpgateError};
+use warpgate_common::{FromTargetOptions, UserSessionId, WarpgateError};
 use warpgate_db_entities::SessionApprovalRequest;
-use warpgate_db_entities::SessionApprovalRequest::{
-    Advertised, UndecidedApprovalRequestStatus, close_request, mark_consumed,
-};
+use warpgate_db_entities::SessionApprovalRequest::{Advertised, mark_consumed};
 
 use super::*;
 use crate::cluster::ClusterNotification;
@@ -20,6 +16,7 @@ use crate::services::Services;
 use crate::{TargetSessionStart, WarpgateServerHandle};
 
 #[must_use]
+#[allow(clippy::large_enum_variant)]
 pub enum GateOutcome<O = warpgate_common::TargetOptions> {
     Approved(ApprovedTarget<O>),
     Refused,
@@ -38,6 +35,7 @@ impl<O> GateOutcome<O> {
 
 /// Current state of an approval gate
 #[must_use]
+#[allow(clippy::large_enum_variant)]
 pub enum PolledGate<O = warpgate_common::TargetOptions> {
     Approved(ApprovedTarget<O>),
     Refused,
@@ -71,6 +69,23 @@ impl GatedConnection {
     }
 }
 
+#[must_use]
+#[allow(clippy::large_enum_variant)]
+pub enum Admission<O = warpgate_common::TargetOptions> {
+    Admitted(AdmittedTarget<O>),
+    Refused,
+    Expired,
+}
+
+impl<O> Admission<O> {
+    pub fn admitted(self) -> Result<AdmittedTarget<O>, WarpgateError> {
+        match self {
+            Self::Admitted(admitted) => Ok(admitted),
+            Self::Refused | Self::Expired => Err(WarpgateError::SessionNotApproved),
+        }
+    }
+}
+
 /// Start a target session, waiting for approval if needed
 /// and handle approval result. This is the only transition path from "authorized" to "admitted" for protocols that can wait for approval.
 ///
@@ -78,18 +93,19 @@ impl GatedConnection {
 ///
 /// `notify_waiting` is called if waiting for an administrator (TODO use a more explicit event sender)
 ///
-/// Refusal return WarpgateError::SessionNotApproved
-///
 /// This wraps require_admin_approval()
+///
+/// Protocols that can communicate with the user during the wait must drive
+/// `require_admin_approval()` + `poll_admin_approval()` themselves.
 pub async fn admit_target_session<O, F, Fut>(
     services: &Services,
     handle: &Arc<Mutex<WarpgateServerHandle>>,
     authorization: TargetAuthorization<O>,
     connection: GatedConnection,
     notify_waiting: F,
-) -> Result<AdmittedTarget<O>, WarpgateError>
+) -> Result<Admission<O>, WarpgateError>
 where
-    O: Send + Sync,
+    O: FromTargetOptions + Send + Sync,
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<(), WarpgateError>>,
 {
@@ -99,26 +115,39 @@ where
         .start_target_session(authorization)
         .await?;
     let authorization = match started {
-        TargetSessionStart::Started(started) => return Ok(started),
+        TargetSessionStart::Started(admitted) => {
+            handle.lock().await.confirm();
+            return Ok(Admission::Admitted(admitted));
+        }
         TargetSessionStart::NeedsApproval(authorization) => authorization,
     };
 
     let session_id = handle.lock().await.user_session_id();
 
-    let outcome: GateOutcome<O> = services
-        .require_admin_approval(authorization, session_id, connection, notify_waiting)
-        .await?;
+    let outcome: GateOutcome<O> = Box::pin(services.require_admin_approval(
+        authorization,
+        session_id,
+        connection,
+        notify_waiting,
+    ))
+    .await?;
 
-    let Some(approved) = outcome.approved() else {
-        warn!(%session_id, "Session was not approved by an administrator");
-        return Err(WarpgateError::SessionNotApproved);
+    let approved = match outcome {
+        GateOutcome::Approved(approved) => approved,
+        GateOutcome::Refused => {
+            warn!(%session_id, "Session was refused by an administrator");
+            return Ok(Admission::Refused);
+        }
+        GateOutcome::Expired => {
+            warn!(%session_id, "Session approval expired without a decision");
+            return Ok(Admission::Expired);
+        }
     };
 
-    handle
-        .lock()
-        .await
-        .register_approved_target_session(approved)
-        .await
+    let mut handle = handle.lock().await;
+    let admitted = handle.register_approved_target_session(approved).await?;
+    handle.confirm();
+    Ok(Admission::Admitted(admitted))
 }
 
 impl Services {
@@ -141,6 +170,13 @@ impl Services {
         }
 
         let session_id = subject.session_id;
+
+        // A target authorization means the user has authenticated, but a login
+        // without an auth state (a ticket) is still in its unauthenticated
+        // phase, whose deadline is shorter than the wait
+        if let Some(pre_auth) = self.pre_auth(&session_id).await {
+            pre_auth.credential_accepted();
+        }
 
         if self.admin_approval_is_remembered(&subject).await? {
             subject.emit_bypassed_event();
@@ -173,9 +209,29 @@ impl Services {
                 decision
             }
             DecisionWaitOutcome::TimedOut => {
+                // `Expired` ends the session, so the question is closed before
+                // returning rather than by the guard's drop task: a row left
+                // pending past this point could still be approved with nobody
+                // waiting on it.
                 guard.timed_out();
-                subject.emit_timed_out_event();
-                return Ok(GateOutcome::Expired);
+                if close_timed_out(&self.db, &subject).await? {
+                    return Ok(GateOutcome::Expired);
+                }
+                // A decision landed between the last poll and the close
+                match row_decision(
+                    &self.db,
+                    session_id,
+                    ApprovalKind::Admin,
+                    &subject.target_name,
+                )
+                .await?
+                {
+                    Some(decision) => {
+                        guard.decided();
+                        decision
+                    }
+                    None => return Ok(GateOutcome::Expired),
+                }
             }
             DecisionWaitOutcome::Ended => return Ok(GateOutcome::Expired),
         };
@@ -225,11 +281,14 @@ impl Services {
             ApprovalKind::Admin,
             &subject.target_name,
         );
-        let row = SessionApprovalRequest::Entity::find()
-            .filter(key.clone().into_condition())
-            .one(&self.db)
-            .await?;
-        let Some(row) = row else {
+        let Some(row) = find_row(
+            &self.db,
+            subject.session_id,
+            ApprovalKind::Admin,
+            &subject.target_name,
+        )
+        .await?
+        else {
             // A fresh question is paid for by the use taken at authentication,
             // so this cannot come back exhausted; matched anyway so the enum
             // stays honest.
@@ -239,7 +298,7 @@ impl Services {
             });
         };
 
-        match row_state(&row)? {
+        match row_state(&row) {
             RowState::Ended => {
                 // request again, spending the ticket if needed
                 Ok(match self.announce_admin_request(&subject).await? {
@@ -252,17 +311,7 @@ impl Services {
                 #[allow(clippy::cast_possible_wrap)]
                 let window = time::Duration::seconds(timeout.as_secs() as i64);
                 if time::OffsetDateTime::now_utc() - row.started >= window {
-                    if close_request(
-                        &self.db,
-                        subject.session_id,
-                        ApprovalKind::Admin,
-                        &subject.target_name,
-                        UndecidedApprovalRequestStatus::TimedOut,
-                    )
-                    .await?
-                    {
-                        subject.emit_timed_out_event();
-                    }
+                    close_timed_out(&self.db, &subject).await?;
                     if matches!(
                         self.announce_admin_request(&subject).await?,
                         Advertised::TicketExhausted

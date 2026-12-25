@@ -37,6 +37,7 @@
     import CredentialUsedStateBadge from 'common/CredentialUsedStateBadge.svelte'
     import EmptyState from 'common/EmptyState.svelte'
     import Loadable from 'common/Loadable.svelte'
+    import OnboardingHint from 'common/OnboardingHint.svelte'
     import {
         abbreviatePublicKey,
         getEffectivePossibleCredentials,
@@ -231,10 +232,15 @@
         }
     }
 
-    async function saveSsoCredential(provider: string | null, email: string) {
+    async function saveSsoCredential(
+        provider: string | null,
+        email: string | null,
+        subject: string | null,
+    ) {
         if (editingSsoCredentialInstance) {
             editingSsoCredentialInstance.provider = provider ?? undefined
-            editingSsoCredentialInstance.email = email
+            editingSsoCredentialInstance.email = email ?? undefined
+            editingSsoCredentialInstance.subject = subject ?? undefined
             await api.updateSsoCredential({
                 userId,
                 id: editingSsoCredentialInstance.id,
@@ -245,7 +251,8 @@
                 userId,
                 newSsoCredential: {
                     provider: provider ?? undefined,
-                    email,
+                    email: email ?? undefined,
+                    subject: subject ?? undefined,
                 },
             })
             credentials.push({
@@ -312,7 +319,11 @@
     <h4 class="m-0">Credentials</h4>
     <span class="ms-auto"></span>
     {#if $adminPermissions.usersEdit}
-        <Button size="sm" color="link" on:click={() => creatingPassword = true}>
+        <Button
+            size="sm"
+            color="link"
+            on:click={() => (creatingPassword = true)}
+        >
             Add password
         </Button>
         <Button
@@ -343,21 +354,26 @@
             Public key credentials will be loaded from LDAP
         </Tooltip>
 
-        <Button size="sm" color="link" on:click={() => creatingOtp = true}>
+        <Button size="sm" color="link" on:click={() => (creatingOtp = true)}>
             Add OTP
         </Button>
         <Button
             size="sm"
             color="link"
             on:click={() => {
-        editingSsoCredentialInstance = null
-        editingSsoCredential = true
-    }}
+                editingSsoCredentialInstance = null
+                editingSsoCredential = true
+            }}
         >
             Add SSO
         </Button>
     {/if}
 </div>
+
+<OnboardingHint>
+    This is how this user will authenticate themselves against Warpgate's native
+    protocol endpoints.
+</OnboardingHint>
 
 <Loadable promise={loadPromise}>
     {#if credentials.length === 0}
@@ -380,7 +396,9 @@
                             {credential.label}
                         </div>
                         <small class="d-block text-muted"
-                            >{abbreviatePublicKey(credential.opensshPublicKey)}</small
+                            >{abbreviatePublicKey(
+                                credential.opensshPublicKey,
+                            )}</small
                         >
                     </div>
                     <CredentialUsedStateBadge {credential} />
@@ -406,29 +424,37 @@
                     <Fa fw icon={faIdBadge} />
                     <span class="label">Single sign-on</span>
                     <span class="text-muted me-auto">
-                        {credential.email}
+                        {[
+                            credential.email,
+                            credential.subject && `sub ${credential.subject}`,
+                        ]
+                            .filter(Boolean)
+                            .join(' · ')}
                         {#if credential.provider}
                             ({credential.provider})
                         {/if}
                     </span>
                 {/if}
 
-                {#if credential.kind === CredentialKind.PublicKey || credential.kind === CredentialKind.Sso}
+                {#if credential.kind === CredentialKind.PublicKey ||
+                    credential.kind === CredentialKind.Sso}
                     <Button
                         class="px-0"
                         color="link"
-                        disabled={credential.kind === CredentialKind.PublicKey && (ldapLinked || !$adminPermissions.usersEdit)}
+                        disabled={credential.kind ===
+                            CredentialKind.PublicKey &&
+                            (ldapLinked || !$adminPermissions.usersEdit)}
                         onclick={e => {
-                    if (credential.kind === CredentialKind.Sso) {
-                        editingSsoCredentialInstance = credential
-                        editingSsoCredential = true
-                    }
-                    if (credential.kind === CredentialKind.PublicKey) {
-                        editingPublicKeyCredentialInstance = credential
-                        editingPublicKeyCredential = true
-                    }
-                    e.preventDefault()
-                }}
+                            if (credential.kind === CredentialKind.Sso) {
+                                editingSsoCredentialInstance = credential
+                                editingSsoCredential = true
+                            }
+                            if (credential.kind === CredentialKind.PublicKey) {
+                                editingPublicKeyCredentialInstance = credential
+                                editingPublicKeyCredential = true
+                            }
+                            e.preventDefault()
+                        }}
                     >
                         Change
                     </Button>
@@ -436,11 +462,12 @@
                 <Button
                     class="px-0"
                     color="link"
-                    disabled={credential.kind === CredentialKind.PublicKey && (ldapLinked || !$adminPermissions.usersEdit)}
+                    disabled={credential.kind === CredentialKind.PublicKey &&
+                        (ldapLinked || !$adminPermissions.usersEdit)}
                     onclick={e => {
-                    deleteCredential(credential)
-                    e.preventDefault()
-                }}
+                        deleteCredential(credential)
+                        e.preventDefault()
+                    }}
                 >
                     Delete
                 </Button>
@@ -449,6 +476,13 @@
     </div>
 
     <h4>Auth policy</h4>
+
+    <OnboardingHint>
+        Auth policy decides which minimum set of credentials is required for
+        each protocol. For example, you can force SSH authentication to require
+        both a key and an OTP (given the user has them).
+    </OnboardingHint>
+
     <AuthPolicyEditor
         bind:value={credentialPolicy}
         existingCredentials={credentials}
@@ -489,8 +523,8 @@
         save={saveCertificateCredential}
         {username}
         onClose={() => {
-        editingCertificateCredential = false
-    }}
+            editingCertificateCredential = false
+        }}
     />
 {/if}
 

@@ -7,6 +7,7 @@
     import { stringifyError } from 'common/errors'
     import { routeQueryParams } from 'common/helpers'
     import Loadable from 'common/Loadable.svelte'
+    import OnboardingHint from 'common/OnboardingHint.svelte'
     import { api, type ExistingApiToken } from 'gateway/lib/api'
     import Fa from 'svelte-fa'
     import CreateApiTokenModal from './CreateApiTokenModal.svelte'
@@ -22,9 +23,11 @@
     const paramLabel = urlParams.get('label') ?? ''
     const paramExpiry = urlParams.get('expiry')
 
-    const initialExpiryMs = paramExpiry
+    const paramExpirySeconds = paramExpiry
         ? parseHumantimeDuration(paramExpiry)
         : undefined
+    const initialExpiryMs =
+        paramExpirySeconds !== undefined ? paramExpirySeconds * 1000 : undefined
 
     if (autoCreate) {
         creatingToken = true
@@ -56,13 +59,18 @@
         color="primary"
         class="ms-auto"
         onclick={e => {
-        creatingToken = true
-        e.preventDefault()
-    }}
+            creatingToken = true
+            e.preventDefault()
+        }}
     >
         Create token
     </Button>
 </div>
+
+<OnboardingHint>
+    Warpgate has full REST API coverage, as well as a Terraform provider and a
+    community-maintained Kubernetes operator.
+</OnboardingHint>
 
 {#if error}
     <Alert color="danger">{error}</Alert>
@@ -93,18 +101,18 @@
                     {#if token.expiry.getTime() < now}
                         <Badge color="danger" class="ms-2">Expired</Badge>
                     {:else}
-                        <Badge color="success" class="ms-2"
-                            >{token.expiry.toLocaleDateString()}</Badge
-                        >
+                        <Badge color="success" class="ms-2">
+                            {token.expiry.toLocaleDateString()}
+                        </Badge>
                     {/if}
                     <span class="ms-auto"></span>
                     <Button
                         color="link"
                         class="ms-2"
                         onclick={e => {
-                    deleteToken(token)
-                    e.preventDefault()
-                }}
+                            deleteToken(token)
+                            e.preventDefault()
+                        }}
                     >
                         Delete
                     </Button>

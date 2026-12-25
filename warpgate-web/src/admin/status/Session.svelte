@@ -14,7 +14,6 @@
         ApprovalRequestStatus,
         api,
         type Recording,
-        type Target,
         type TargetSessionSnapshot,
         type UserSessionSnapshot,
     } from 'admin/lib/api'
@@ -24,6 +23,7 @@
     import AsyncButton from 'common/AsyncButton.svelte'
     import DelayedSpinner from 'common/DelayedSpinner.svelte'
     import { stringifyError } from 'common/errors'
+    import OnboardingHint from 'common/OnboardingHint.svelte'
     import { PROTOCOL_PROPERTIES } from 'common/protocols'
     import RelativeDate from 'common/RelativeDate.svelte'
     import {
@@ -32,6 +32,7 @@
         recordingTypeLabel,
     } from 'common/recordings'
     import StickyActionBar from 'common/StickyActionBar.svelte'
+    import { setCurrentSidebarSubtitle } from 'common/sidebarState.svelte'
     import { formatDistance } from 'date-fns'
     import { onDestroy } from 'svelte'
     import Fa from 'svelte-fa'
@@ -46,6 +47,9 @@
 
     let error: string | null = $state(null)
     let session: UserSessionSnapshot | null = $state(null)
+    setCurrentSidebarSubtitle(
+        () => session && (session.username ?? session.id.slice(0, 8)),
+    )
     let recordings: Recording[] | null = $state(null)
 
     async function load() {
@@ -57,32 +61,6 @@
     async function close() {
         if (!session) return
         api.closeSession(session)
-    }
-
-    function getTargetAddress(target: Target) {
-        let address = '<unknown>'
-        if (target.options.kind === 'Ssh') {
-            address = `${target.options.host}:${target.options?.port}`
-        }
-        if (target.options.kind === 'MySql') {
-            address = `${target.options.host}:${target.options?.port}`
-        }
-        if (target.options.kind === 'Postgres') {
-            address = `${target.options.host}:${target.options?.port}`
-        }
-        if (target.options.kind === 'Http') {
-            address = target.options.url
-        }
-        if (target.options.kind === 'Kubernetes') {
-            address = target.options.clusterUrl
-        }
-        if (target.options.kind === 'Vnc') {
-            address = `${target.options.host}:${target.options?.port}`
-        }
-        if (target.options.kind === 'Rdp') {
-            address = `${target.options.host}:${target.options?.port}`
-        }
-        return address
     }
 
     function getRecordingsForSession(s: TargetSessionSnapshot) {
@@ -112,7 +90,10 @@
         </div>
         <div class="text-muted ms-auto">
             {#if session.ended}
-                {formatDistance(new Date(session.started), new Date(session.ended))}
+                {formatDistance(
+                    new Date(session.started),
+                    new Date(session.ended),
+                )}
                 long
             {/if}
             {#if session.nodeHostname}
@@ -120,6 +101,10 @@
             {/if}
         </div>
     </div>
+
+    <OnboardingHint>
+        This page shows the overview and the log of a single user's session.
+    </OnboardingHint>
 
     <div class="list-group list-group-flush tree">
         <div class="list-group-item">
@@ -163,9 +148,11 @@
                     <Fa fw icon={faHand} />
                     {#if approval.status === ApprovalRequestStatus.Approved}
                         <span class="text-muted">Approved for</span>
-                    {:else if approval.status === ApprovalRequestStatus.Rejected}
+                    {:else if approval.status ===
+                        ApprovalRequestStatus.Rejected}
                         <span class="text-muted">Rejected for</span>
-                    {:else if approval.status === ApprovalRequestStatus.TimedOut}
+                    {:else if approval.status ===
+                        ApprovalRequestStatus.TimedOut}
                         <span class="text-muted">Request timed out for</span>
                     {/if}
                 {/if}
@@ -212,7 +199,9 @@
                 {/if}
             </div>
 
-            {#each getRecordingsForSession(targetSession) as recording (recording.id)}
+            {#each getRecordingsForSession(
+                targetSession,
+            ) as recording (recording.id)}
                 {@const metadata = JSON.parse(recording.metadata)}
                 <div class="list-group-item">
                     <div class="indent">·</div>
@@ -226,7 +215,9 @@
                     {/if}
 
                     <Badge
-                        href={$adminPermissions.recordingsView ? `#/status/recordings/${recording.id}` : undefined}
+                        href={$adminPermissions.recordingsView
+                            ? `#/status/recordings/${recording.id}`
+                            : undefined}
                         color="warning"
                         class="d-flex align-items-center"
                     >
@@ -236,7 +227,9 @@
 
                     <div class="meta-fields ms-2">
                         {#if metadata}
-                            {#each recordingMetadataToFieldSet(metadata) as item (item[0])}
+                            {#each recordingMetadataToFieldSet(
+                                metadata,
+                            ) as item (item[0])}
                                 <small class="me-2">
                                     <span class="text-muted"> {item[0]}: </span>
                                     {item[1]}
@@ -269,7 +262,8 @@
         }}
     />
 
-    {#if !session.ended && PROTOCOL_PROPERTIES[session.protocol]?.sessionsCanBeClosed}
+    {#if !session.ended &&
+        PROTOCOL_PROPERTIES[session.protocol]?.sessionsCanBeClosed}
         <StickyActionBar>
             <AsyncButton color="warning" click={close}>
                 Close session now

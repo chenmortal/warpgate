@@ -77,7 +77,10 @@
                     <Input
                         type="select"
                         value={keySource}
-                        onchange={(e) => changeKeySource((e.target as HTMLSelectElement).value)}
+                        onchange={e =>
+                            changeKeySource(
+                                (e.target as HTMLSelectElement).value,
+                            )}
                     >
                         <option value="paste">Pasting a private key</option>
                         <option value="reference">
@@ -120,7 +123,7 @@
                 Save
             </Button>
 
-            <Button class="modal-button" color="danger" on:click={_cancel}>
+            <Button class="modal-button" color="secondary" on:click={_cancel}>
                 Cancel
             </Button>
         </ModalFooter>

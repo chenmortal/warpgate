@@ -34,8 +34,11 @@ cdx.xml
 node_modules
 
 .github
+!/.github/workflows
 /*.md
 .env
 
 rustc-ice-*.txt
 .zed
+
+coverage.lcov

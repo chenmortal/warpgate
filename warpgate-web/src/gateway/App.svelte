@@ -84,6 +84,13 @@
             asyncComponent: () => import('./ProfileCredentials.svelte'),
             conditions: [requireLogin],
         }),
+        '/authorize-terminal': wrap({
+            asyncComponent: () => import('./AuthorizeTerminal.svelte'),
+            conditions: [requireLogin],
+            userData: {
+                doNotShowAuthRequests: true,
+            },
+        }),
         '/ticket-requests': wrap({
             asyncComponent: () => import('./TicketRequests.svelte'),
             conditions: [requireLogin],
@@ -170,8 +177,8 @@
                         color="success"
                         class="mb-4 d-flex align-items-center w-100 text-start"
                         on:click={() => {
-                        push(`/login/${authRequest.id}`)
-                    }}
+                            push(`/login/${authRequest.id}`)
+                        }}
                     >
                         <div>
                             <strong class="d-block">

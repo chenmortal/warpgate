@@ -11,10 +11,8 @@ bytes.workspace = true
 futures.workspace = true
 mongo_common = "0.1.1"
 mongowire = { version = "0.1.1", features = ["server"] }
-rustls.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tokio-rustls.workspace = true
 tracing.workspace = true
 url.workspace = true
 warpgate-common = { path = "../warpgate-common", default-features = false }
