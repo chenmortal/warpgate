@@ -18,8 +18,8 @@ export const protocolInfo: Partial<Record<TargetKind, string>> = {
 ## SSH protocol
 
 * Only secure kex and encryption is allowed by default.
-* Per-target \`Allow insecure algorithms\` re-enables legacy DH-group1/14, 3DES, HMAC-SHA1 and RSA-SHA1 for older targets.
-* Minimum target: any SSH2 server; pre-OpenSSH 6.5 (2014) may require \`Allow insecure algorithms\`.
+* Per-target \`Crypto level\`: \`Allow legacy algorithms\` re-enables DH-group1/14, 3DES, HMAC-SHA1 and RSA-SHA1 for older targets; \`Post-quantum key exchange only\` restricts key exchange to ML-KEM and sntrup761 hybrids.
+* Minimum target: any SSH2 server; pre-OpenSSH 6.5 (2014) may require \`Allow legacy algorithms\`; post-quantum only needs OpenSSH 8.5+.
 
 ## Supported Warpgate credentials
 
@@ -115,16 +115,16 @@ export const protocolInfo: Partial<Record<TargetKind, string>> = {
 
 ## Warpgate ↔ client
 
-* TLS is optional and detected automatically per connection (\`tls=true\` recommended).
-* Client authenticates with SASL PLAIN (cleartext password) — use TLS to protect it.
+* TLS is required by default (\`mongo.require_client_tls: true\`): plaintext clients are refused with a \`WarpgateTLSRequired\` error. Set \`mongo.require_client_tls: false\` to accept plaintext clients with a warning.
+* Client authenticates with SASL PLAIN (cleartext password) — always use TLS to protect it. Drivers that send credentials in the first \`hello\` (\`speculativeAuthenticate\`) may do so before the server can refuse a plaintext connection.
 
 ## MongoDB protocol
 
 * OP_MSG messages are proxied; the legacy \`hello\`/\`isMaster\` handshake is answered by Warpgate.
 * Minimum target: MongoDB 4.0+ (SCRAM-SHA-256), minimum client: MongoDB 3.6+ (OP_MSG).
-* Compression and checksums are not negotiated.
+* Compression is not supported: compression offers are removed from post-login \`hello\` commands and \`OP_COMPRESSED\` messages are refused with \`WarpgateCompressionNotSupported\` (9003). Client \`OP_MSG\` checksums are preserved and recomputed when Warpgate rewrites a message.
 * Users connect with \`authMechanism=PLAIN\` and a \`user#target\` username.
-* Clients must use TLS (\`tls=true\`, \`mongosh --tls\`): PLAIN sends the password in clear text, so plaintext clients are refused unless \`mongo.require_client_tls: false\` is set in the config.
+* Clients must use TLS (\`tls=true\`, \`mongosh --tls\`): PLAIN sends the password in clear text. Plaintext is only accepted if \`mongo.require_client_tls: false\` is set in the config.
 
 ## Supported Warpgate credentials
 

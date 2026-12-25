@@ -7,7 +7,7 @@ use mongo_common::bson::{Binary, BinarySubtype};
 use mongowire::MessageBody;
 use mongowire::api::response::op_msg;
 use mongowire::api::{handshake_reply, ping_reply, query_handshake_reply};
-use mongowire::messages::{Header, MsgFlags, OpReply, Opcode};
+use mongowire::messages::{Header, MsgFlags, OpReply};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex;
 use tracing::{error, info, info_span, warn};
@@ -75,7 +75,8 @@ pub struct MongoSession<S: AsyncRead + AsyncWrite + Send + Unpin> {
     next_request_id: i32,
     auth_reply_mode: AuthReplyMode,
     /// The client connected without TLS while `mongo.require_client_tls` is
-    /// set: refuse it at its first message, before it sends credentials.
+    /// set: refuse it at its first message. Drivers that use speculative
+    /// authentication may already have sent credentials in that message.
     reject_plaintext: bool,
 }
 
@@ -183,36 +184,7 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> MongoSession<S> {
     /// Answers the client's first message (its `hello`, before any
     /// credentials) with a "TLS is required" error and closes the connection.
     async fn refuse_plaintext_client(&mut self) -> Result<(), MongoError> {
-        warn!("Refusing a MongoDB client that connected without TLS (mongo.require_client_tls)");
-        let Some((header, body)) = self.stream.recv().await? else {
-            return Ok(());
-        };
-        match body {
-            MessageBody::Query(_) => {
-                // Legacy drivers read `$err`; modern ones (pymongo) read
-                // `errmsg` when `ok` is 0, so send both.
-                let mut doc = Document::new();
-                doc.add("ok", 0.0_f64);
-                doc.add("errmsg", TLS_REQUIRED_MESSAGE);
-                doc.add("code", TLS_REQUIRED_CODE);
-                doc.add("codeName", "WarpgateTLSRequired");
-                doc.add("$err", TLS_REQUIRED_MESSAGE);
-                let reply = query_handshake_reply(doc.encode()?);
-                self.send_op_reply(header.request_id, reply).await?;
-            }
-            _ => {
-                self.send_error(
-                    header.request_id,
-                    AuthFailure::new(
-                        TLS_REQUIRED_CODE,
-                        "WarpgateTLSRequired",
-                        TLS_REQUIRED_MESSAGE,
-                    ),
-                )
-                .await?;
-            }
-        }
-        Ok(())
+        refuse_plaintext_stream(&mut self.stream, &mut self.next_request_id).await
     }
 
     /// Handles handshake and authentication traffic until the login completes.
@@ -418,12 +390,13 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> MongoSession<S> {
         request_id: i32,
         failure: AuthFailure,
     ) -> Result<(), MongoError> {
-        let mut doc = Document::new();
-        doc.add("ok", 0.0_f64);
-        doc.add("errmsg", failure.message);
-        doc.add("code", failure.code);
-        doc.add("codeName", failure.code_name);
-        self.send_reply_body(request_id, command_body(doc)?).await
+        send_error_on(
+            &mut self.stream,
+            &mut self.next_request_id,
+            request_id,
+            failure,
+        )
+        .await
     }
 
     async fn send_reply(&mut self, response_to: i32, body: MessageBody) -> Result<(), MongoError> {
@@ -435,36 +408,40 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> MongoSession<S> {
         response_to: i32,
         body: MessageBody,
     ) -> Result<(), MongoError> {
-        let request_id = self.next_request_id;
-        self.next_request_id = self.next_request_id.wrapping_add(1);
-        let header = Header::new(request_id, response_to, body.opcode());
-        self.stream.push(&header, &body)?;
-        self.stream.flush().await?;
-        Ok(())
+        send_reply_body_on(
+            &mut self.stream,
+            &mut self.next_request_id,
+            response_to,
+            body,
+        )
+        .await
     }
 
     async fn send_op_reply(&mut self, response_to: i32, reply: OpReply) -> Result<(), MongoError> {
-        let request_id = self.next_request_id;
-        self.next_request_id = self.next_request_id.wrapping_add(1);
-        let header = Header::new(request_id, response_to, Opcode::Reply);
-        self.stream.push(&header, &MessageBody::Reply(reply))?;
-        self.stream.flush().await?;
-        Ok(())
+        send_reply_body_on(
+            &mut self.stream,
+            &mut self.next_request_id,
+            response_to,
+            MessageBody::Reply(reply),
+        )
+        .await
+    }
+
+    /// Answers the client's next requests with a target error, since the login
+    /// reply for `pending_request_id` has already been sent.
+    async fn reply_target_error(&mut self, message: &'static str) -> Result<(), MongoError> {
+        reply_target_error_stream(&mut self.stream, &mut self.next_request_id, message).await
     }
 
     async fn run_authorized(mut self, approved: ApprovedTarget) -> Result<(), MongoError> {
         let Ok(approved) = approved.narrow::<TargetMongoOptions>() else {
             warn!("Selected target is not a MongoDB target");
-            self.send_error(
-                self.pending_request_id,
-                AuthFailure::new(
-                    9001,
-                    "WarpgateTargetError",
-                    "Warpgate target is not a MongoDB target",
-                ),
-            )
-            .await?;
-            return Ok(());
+            // The login was already acknowledged by `send_auth_ok`; answer the
+            // client's next request rather than sending a second reply to the
+            // pending request id.
+            return self
+                .reply_target_error("Warpgate target is not a MongoDB target")
+                .await;
         };
 
         let admitted = self
@@ -490,22 +467,8 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> MongoSession<S> {
                 // has a `responseTo` the driver is no longer waiting for, so
                 // answer the client's following requests with the error
                 // instead (drivers may pipeline a few before reading).
-                for _ in 0..TARGET_FAILURE_MAX_REPLIES {
-                    let Ok(Ok(Some((header, _)))) =
-                        tokio::time::timeout(TARGET_FAILURE_REPLY_WAIT, self.stream.recv()).await
-                    else {
-                        break;
-                    };
-                    self.send_error(
-                        header.request_id,
-                        AuthFailure::new(
-                            9001,
-                            "WarpgateTargetError",
-                            "Failed to connect to the target database",
-                        ),
-                    )
+                self.reply_target_error("Failed to connect to the target database")
                     .await?;
-                }
                 return Err(error);
             }
         };
@@ -523,6 +486,101 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> MongoSession<S> {
         )
         .await
     }
+}
+
+async fn send_reply_body_on<S: AsyncRead + AsyncWrite + Send + Unpin>(
+    stream: &mut MongoStream<S>,
+    next_request_id: &mut i32,
+    response_to: i32,
+    body: MessageBody,
+) -> Result<(), MongoError> {
+    let request_id = *next_request_id;
+    *next_request_id = next_request_id.wrapping_add(1);
+    let header = Header::new(request_id, response_to, body.opcode());
+    stream.push(&header, &body)?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn send_error_on<S: AsyncRead + AsyncWrite + Send + Unpin>(
+    stream: &mut MongoStream<S>,
+    next_request_id: &mut i32,
+    request_id: i32,
+    failure: AuthFailure,
+) -> Result<(), MongoError> {
+    let mut doc = Document::new();
+    doc.add("ok", 0.0_f64);
+    doc.add("errmsg", failure.message);
+    doc.add("code", failure.code);
+    doc.add("codeName", failure.code_name);
+    send_reply_body_on(stream, next_request_id, request_id, command_body(doc)?).await
+}
+
+/// Answers the client's first message with a TLS-required error and stops.
+async fn refuse_plaintext_stream<S: AsyncRead + AsyncWrite + Send + Unpin>(
+    stream: &mut MongoStream<S>,
+    next_request_id: &mut i32,
+) -> Result<(), MongoError> {
+    warn!("Refusing a MongoDB client that connected without TLS (mongo.require_client_tls)");
+    let Some((header, body)) = stream.recv().await? else {
+        return Ok(());
+    };
+    match body {
+        MessageBody::Query(_) => {
+            // Legacy drivers read `$err`; modern ones (pymongo) read
+            // `errmsg` when `ok` is 0, so send both.
+            let mut doc = Document::new();
+            doc.add("ok", 0.0_f64);
+            doc.add("errmsg", TLS_REQUIRED_MESSAGE);
+            doc.add("code", TLS_REQUIRED_CODE);
+            doc.add("codeName", "WarpgateTLSRequired");
+            doc.add("$err", TLS_REQUIRED_MESSAGE);
+            let reply = query_handshake_reply(doc.encode()?);
+            send_reply_body_on(
+                stream,
+                next_request_id,
+                header.request_id,
+                MessageBody::Reply(reply),
+            )
+            .await?;
+        }
+        _ => {
+            send_error_on(
+                stream,
+                next_request_id,
+                header.request_id,
+                AuthFailure::new(
+                    TLS_REQUIRED_CODE,
+                    "WarpgateTLSRequired",
+                    TLS_REQUIRED_MESSAGE,
+                ),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn reply_target_error_stream<S: AsyncRead + AsyncWrite + Send + Unpin>(
+    stream: &mut MongoStream<S>,
+    next_request_id: &mut i32,
+    message: &'static str,
+) -> Result<(), MongoError> {
+    for _ in 0..TARGET_FAILURE_MAX_REPLIES {
+        let Ok(Ok(Some((header, _)))) =
+            tokio::time::timeout(TARGET_FAILURE_REPLY_WAIT, stream.recv()).await
+        else {
+            break;
+        };
+        send_error_on(
+            stream,
+            next_request_id,
+            header.request_id,
+            AuthFailure::new(9001, "WarpgateTargetError", message),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 const TLS_REQUIRED_CODE: i32 = 9002;
@@ -702,5 +760,152 @@ mod tests {
         assert_eq!(spec.get("ok"), Some(&Bson::Double(0.0)));
         assert_eq!(spec.get("errmsg"), Some(&Bson::String("nope".to_owned())));
         assert_eq!(spec.get("code"), Some(&Bson::Int32(18)));
+    }
+    use mongowire::messages::Opcode;
+    use tokio::io::duplex;
+    use tokio::time::timeout;
+
+    fn ping_body() -> MessageBody {
+        let mut doc = Document::new();
+        doc.add("ping", 1_i32);
+        MessageBody::Msg(op_msg(MsgFlags::empty(), doc.encode().unwrap()).unwrap())
+    }
+
+    #[test]
+    fn require_client_tls_defaults_on() {
+        assert!(warpgate_common::MongoConfig::default().require_client_tls);
+    }
+
+    async fn assert_plaintext_refused(legacy: bool) {
+        let (client_io, server_io) = duplex(4096);
+        let mut client = MongoStream::new(client_io);
+        let mut server = MongoStream::new(server_io);
+        let server_task = tokio::spawn(async move {
+            let mut next_request_id = 5;
+            let result = refuse_plaintext_stream(&mut server, &mut next_request_id).await;
+            (result, next_request_id)
+        });
+
+        let header = Header::new(7, 0, if legacy { Opcode::Query } else { Opcode::Msg });
+        let body = if legacy {
+            let mut doc = Document::new();
+            doc.add("isMaster", 1_i32);
+            MessageBody::Query(mongowire::OpQuery::handshake(doc.encode().unwrap()))
+        } else {
+            let mut doc = Document::new();
+            doc.add("hello", 1_i32);
+            MessageBody::Msg(op_msg(MsgFlags::empty(), doc.encode().unwrap()).unwrap())
+        };
+        client.push(&header, &body).unwrap();
+        client.flush().await.unwrap();
+
+        let (reply_header, reply_body) = timeout(Duration::from_secs(2), client.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply_header.response_to, 7);
+        let doc = match reply_body {
+            MessageBody::Msg(msg) => msg.document().shallow().unwrap(),
+            MessageBody::Reply(reply) => reply.documents[0].shallow().unwrap(),
+            other => panic!("unexpected reply: {other:?}"),
+        };
+        assert_eq!(doc.get("ok"), Some(&Bson::Double(0.0)));
+        assert_eq!(doc.get("code"), Some(&Bson::Int32(TLS_REQUIRED_CODE)));
+        assert_eq!(
+            doc.get("codeName"),
+            Some(&Bson::String("WarpgateTLSRequired".to_owned()))
+        );
+        assert!(
+            matches!(doc.get("errmsg"), Some(Bson::String(errmsg)) if errmsg.contains("TLS is required"))
+        );
+        if legacy {
+            assert!(
+                matches!(doc.get("$err"), Some(Bson::String(err)) if err.contains("TLS is required"))
+            );
+        }
+
+        let (result, next_request_id) = timeout(Duration::from_secs(2), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.is_ok());
+        assert_eq!(next_request_id, 6);
+        // The server helper returns after replying and closes the connection.
+        assert!(matches!(
+            timeout(Duration::from_secs(2), client.recv())
+                .await
+                .unwrap(),
+            Ok(None)
+        ));
+    }
+
+    #[tokio::test]
+    async fn plaintext_client_is_refused_with_tls_required() {
+        assert_plaintext_refused(false).await;
+        assert_plaintext_refused(true).await;
+    }
+
+    async fn assert_target_error_replies(message: &'static str) {
+        let (client_io, server_io) = duplex(4096);
+        let mut client = MongoStream::new(client_io);
+        let mut server = MongoStream::new(server_io);
+        let server_task = tokio::spawn(async move {
+            let mut next_request_id = 1;
+            let result =
+                reply_target_error_stream(&mut server, &mut next_request_id, message).await;
+            (result, next_request_id)
+        });
+
+        // A failed target must not send a reply before the client sends a
+        // new request (it must not reuse the already-answered request id).
+        assert!(
+            timeout(Duration::from_millis(100), client.recv())
+                .await
+                .is_err()
+        );
+
+        let body = ping_body();
+        for request_id in [42, 43] {
+            client
+                .push(&Header::new(request_id, 0, Opcode::Msg), &body)
+                .unwrap();
+            client.flush().await.unwrap();
+            let (reply_header, reply_body) = timeout(Duration::from_secs(2), client.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply_header.response_to, request_id);
+            let MessageBody::Msg(msg) = reply_body else {
+                panic!("expected OP_MSG");
+            };
+            let doc = msg.document().shallow().unwrap();
+            assert_eq!(doc.get("ok"), Some(&Bson::Double(0.0)));
+            assert_eq!(doc.get("code"), Some(&Bson::Int32(9001)));
+            assert_eq!(
+                doc.get("codeName"),
+                Some(&Bson::String("WarpgateTargetError".to_owned()))
+            );
+            assert_eq!(doc.get("errmsg"), Some(&Bson::String(message.to_owned())));
+        }
+
+        drop(client);
+        let (result, next_request_id) = timeout(Duration::from_secs(2), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.is_ok());
+        assert_eq!(next_request_id, 3);
+    }
+
+    #[tokio::test]
+    async fn target_failure_answers_the_next_requests_with_9001() {
+        assert_target_error_replies("Failed to connect to the target database").await;
+    }
+
+    #[tokio::test]
+    async fn target_mismatch_answers_the_next_requests_with_9001() {
+        assert_target_error_replies("Warpgate target is not a MongoDB target").await;
     }
 }

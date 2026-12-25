@@ -8,23 +8,21 @@ mod session;
 mod session_handle;
 mod stream;
 use std::fmt::Debug;
-use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use bytes::{Bytes, BytesMut};
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use mongowire::messages::Opcode;
-use rustls::ServerConfig;
-use rustls::server::NoClientAuth;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tracing::{Instrument, error, info, warn};
-use warpgate_common::ListenEndpoint;
 use warpgate_common::helpers::net::accept_loop;
+use warpgate_common::{ListenEndpoint, Protocol};
 use warpgate_core::{ProtocolServer, Services, State, UserSessionStateInit};
 use warpgate_tls::{
-    MaybeTlsStream, PrefixedStream, ResolveServerCert, ServerTlsStream, TlsCertificateAndPrivateKey,
+    MaybeTlsStream, PostQuantumPreferringServerConfig, PrefixedStream, ServerTlsStream,
+    TlsCertificateAndPrivateKey,
 };
 
 use crate::session::MongoSession;
@@ -95,29 +93,25 @@ impl ProtocolServer for MongoProtocolServer {
             .next()
             .context("MongoDB requires a TLS certificate and key")?;
 
-        let tls_config = ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()?
-        .with_client_cert_verifier(Arc::new(NoClientAuth))
-        .with_cert_resolver(Arc::new(ResolveServerCert(Arc::new(
-            certificate_and_key.into(),
-        ))));
+        let tls_config = PostQuantumPreferringServerConfig::with_single_certificate(
+            certificate_and_key,
+            self.services
+                .post_quantum_required_for_clients(Protocol::Mongo),
+        )?;
 
         let listener = address.tcp_accept_stream().await?;
         // The first bytes decide whether the connection speaks TLS or
         // plaintext MongoDB. A plaintext connection would carry the PLAIN
         // credentials unencrypted, so it is refused unless
         // `mongo.require_client_tls` is turned off (then it is only logged).
-        let tls_config = Arc::new(tls_config);
-
         let services = self.services;
         Ok(async move {
             accept_loop(
                 "MongoDB connection",
                 listener,
                 proxy_protocol,
-                move |mut stream, remote_address| {
+                services.login_protection.clone(),
+                move |mut stream, remote_address, pre_auth| {
                     let tls_config = tls_config.clone();
                     let services = services.clone();
                     async move {
@@ -148,6 +142,7 @@ impl ProtocolServer for MongoProtocolServer {
                                     handle: Box::new(session_handle),
                                 },
                                 transport,
+                                pre_auth,
                             )
                             .await
                             .context("registering session")?;

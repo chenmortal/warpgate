@@ -3,13 +3,21 @@ use std::error::Error;
 use poem::error::ResponseError;
 use poem_openapi::ApiResponse;
 use uuid::Uuid;
-use warpgate_aws::AwsError;
 use warpgate_ca::CaError;
 use warpgate_ldap::LdapError;
 use warpgate_sso::SsoError;
 use warpgate_tls::RustlsSetupError;
 
 use crate::{AdminPermission, SecretError};
+
+/// The reason that login protection refused a login
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginRefusal {
+    #[error("the address is blocked")]
+    IpBlocked,
+    #[error("the account is locked")]
+    UserLocked,
+}
 
 #[derive(thiserror::Error, Debug)]
 pub enum WarpgateError {
@@ -25,14 +33,16 @@ pub enum WarpgateError {
     Other(Box<dyn Error + Send + Sync>),
     #[error("user {0} not found")]
     UserNotFound(String),
-    #[error("user {0} already exists")]
-    UserAlreadyExists(String),
+    #[error("name already exists")]
+    NameTaken,
     #[error("role {0} not found")]
     RoleNotFound(String),
     #[error("failed to parse URL: {0}")]
     UrlParse(#[from] url::ParseError),
     #[error("deserialization failed: {0}")]
     DeserializeJson(#[from] serde_json::Error),
+    #[error("invalid UTF-8: {0}")]
+    Utf8(#[from] std::string::FromUtf8Error),
     #[error("no valid Host header found and `external_host` config option is not set")]
     ExternalHostUnknown,
     #[error("current hostname ({0}) is not on the whitelist ({1:?})")]
@@ -44,6 +54,10 @@ pub enum WarpgateError {
     /// A request that passed schema validation but is still not acceptable
     #[error("{0}")]
     InvalidRequest(String),
+    #[error("request body too large")]
+    RequestBodyTooLarge,
+    #[error("timed out reading the request body")]
+    RequestBodyTimeout,
     /// Somebody called WarpgateServerHandle::set_user_info twice
     #[error("user session is already attributed to another user")]
     UserSessionAlreadyAttributed,
@@ -77,10 +91,14 @@ pub enum WarpgateError {
     NoAdminAccess,
     #[error("admin permission required: {0:?}")]
     NoAdminPermission(AdminPermission),
+    #[error("cannot modify a user with admin permissions you do not hold")]
+    TargetUserOutranksAdmin,
     #[error("AWS: {0}")]
-    Aws(AwsError),
+    Aws(Box<dyn Error + Send + Sync>),
     #[error("IP address {0} is not in the allowed range for user {1}")]
     IpAddrNotAllowed(String, String),
+    #[error("login refused: {0}")]
+    LoginRefused(LoginRefusal),
     #[error("could not parse IP network address: {0}")]
     InvalidNetworkAddress(String),
     #[error("session limit reached")]
@@ -91,6 +109,8 @@ pub enum WarpgateError {
     SessionNotApproved,
     #[error("cluster peer unreachable: {0}")]
     ClusterPeerUnreachable(String),
+    #[error("refusing to impersonate {0:?} on a Kubernetes target")]
+    ImpersonationRefused(String),
     #[error(transparent)]
     Encryption(#[from] crate::encryption::EncryptionError),
 }
@@ -100,6 +120,20 @@ pub trait UserFacingReason {
     fn user_facing_reason(&self) -> String;
 }
 
+impl<T: UserFacingReason + ?Sized> UserFacingReason for std::sync::Arc<T> {
+    fn user_facing_reason(&self) -> String {
+        (**self).user_facing_reason()
+    }
+}
+
+pub fn io_connect_reason(error: &std::io::Error) -> &'static str {
+    match error.kind() {
+        std::io::ErrorKind::ConnectionRefused => "Target refused the connection",
+        std::io::ErrorKind::TimedOut => "Connection to the target timed out",
+        _ => "Could not connect to the target",
+    }
+}
+
 impl UserFacingReason for WarpgateError {
     fn user_facing_reason(&self) -> String {
         match self {
@@ -107,19 +141,24 @@ impl UserFacingReason for WarpgateError {
             | Self::InvalidTarget
             | Self::InvalidCredentialType
             | Self::UserNotFound(_)
-            | Self::UserAlreadyExists(_)
+            | Self::NameTaken
             | Self::SessionNotApproved
             | Self::UserSessionAlreadyAttributed
             | Self::UserSessionEnded
             | Self::NoAdminAccess
             | Self::NoAdminPermission(_)
+            | Self::TargetUserOutranksAdmin
             | Self::IpAddrNotAllowed(..)
+            | Self::LoginRefused(_)
             | Self::InvalidNetworkAddress(_)
             | Self::SessionLimitReached
             | Self::RateLimiterInvalidQuota(_)
             | Self::ExternalHostUnknown
             | Self::NoHostInUrl
             | Self::InvalidRequest(_)
+            | Self::RequestBodyTooLarge
+            | Self::RequestBodyTimeout
+            | Self::ImpersonationRefused(_)
             | Self::SessionEnd => self.to_string(),
 
             Self::Sso(e) => e.user_facing_reason(),
@@ -134,6 +173,7 @@ impl UserFacingReason for WarpgateError {
             Self::DatabaseError(_) => "database error".into(),
             Self::UrlParse(_) => "failed to parse URL".into(),
             Self::DeserializeJson(_) => "deserialization failed".into(),
+            Self::Utf8(_) => "invalid UTF-8".into(),
             Self::InconsistentState(_) => "inconsistent state".into(),
             Self::ExternalHostNotWhitelisted(..) => "hostname is not on the whitelist".into(),
             Self::RoleNotFound(_) => "role not found".into(),
@@ -170,9 +210,8 @@ impl UserFacingReason for SsoError {
             | Self::Signing(_)
             | Self::Jwt(_)
             | Self::SignatureVerification(_) => "SSO token verification failed".into(),
-            Self::Reqwest(_) | Self::Io(_) => "SSO provider request failed".into(),
+            Self::Reqwest(_) | Self::Io(_) | Self::Tls(_) => "SSO provider request failed".into(),
             Self::GoogleDirectory(_) => "Google Directory API error".into(),
-            Self::Other(_) => "SSO error".into(),
         }
     }
 }
@@ -188,7 +227,7 @@ impl UserFacingReason for LdapError {
             Self::NoUsername(_) => "cannot determine username for user",
             Self::NoUUID(_) => "cannot determine UUID for user",
             Self::AmbiguousMatch { .. } => "LDAP lookup matched more than one entry",
-            Self::LdapClientError(_) | Self::JsonError(_) | Self::Other(_) => "LDAP error",
+            Self::LdapClientError(_) | Self::JsonError(_) => "LDAP error",
         }
         .into()
     }
@@ -200,12 +239,19 @@ impl ResponseError for WarpgateError {
             Self::InvalidTicket(_)
             | Self::UserNotFound(_)
             | Self::RoleNotFound(_)
-            | Self::IpAddrNotAllowed(..) => poem::http::StatusCode::UNAUTHORIZED,
-            Self::UserAlreadyExists(_) => poem::http::StatusCode::CONFLICT,
+            | Self::IpAddrNotAllowed(..)
+            | Self::LoginRefused(_) => poem::http::StatusCode::UNAUTHORIZED,
+            Self::NameTaken => poem::http::StatusCode::CONFLICT,
             Self::InvalidRequest(_) => poem::http::StatusCode::BAD_REQUEST,
-            Self::NoAdminAccess | Self::NoAdminPermission(_) => poem::http::StatusCode::FORBIDDEN,
+            Self::RequestBodyTooLarge => poem::http::StatusCode::PAYLOAD_TOO_LARGE,
+            Self::RequestBodyTimeout => poem::http::StatusCode::REQUEST_TIMEOUT,
+            Self::NoAdminAccess | Self::NoAdminPermission(_) | Self::TargetUserOutranksAdmin => {
+                poem::http::StatusCode::FORBIDDEN
+            }
             Self::SessionLimitReached => poem::http::StatusCode::TOO_MANY_REQUESTS,
-            Self::SessionNotApproved => poem::http::StatusCode::FORBIDDEN,
+            Self::SessionNotApproved | Self::ImpersonationRefused(_) => {
+                poem::http::StatusCode::FORBIDDEN
+            }
             Self::ClusterPeerUnreachable(_) => poem::http::StatusCode::BAD_GATEWAY,
             _ => poem::http::StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -215,12 +261,6 @@ impl ResponseError for WarpgateError {
 impl From<Box<dyn Error + Send + Sync + 'static>> for WarpgateError {
     fn from(err: Box<dyn Error + Send + Sync + 'static>) -> Self {
         Self::Other(err)
-    }
-}
-
-impl WarpgateError {
-    pub fn other<E: Error + Send + Sync + 'static>(err: E) -> Self {
-        Self::Other(Box::new(err))
     }
 }
 

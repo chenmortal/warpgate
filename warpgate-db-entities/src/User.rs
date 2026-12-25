@@ -1,13 +1,14 @@
+use warpgate_common::UserId;
 use std::str::FromStr;
 
 use ipnet::IpNet;
 use poem_openapi::Object;
 use sea_orm::Set;
 use sea_orm::entity::prelude::*;
-use sea_orm::sea_query::{Func, IntoCondition};
+use sea_orm::sea_query::Func;
 use serde::Serialize;
 use uuid::Uuid;
-use warpgate_common::{User, UserDetails, WarpgateError};
+use warpgate_common::{ProviderId, User, UserDetails, WarpgateError};
 
 use crate::{
     CertificateCredential, OtpCredential, PasswordCredential, PublicKeyCredential, Role,
@@ -19,7 +20,7 @@ use crate::{
 #[oai(rename = "User")]
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
-    pub id: Uuid,
+    pub id: UserId,
     #[sea_orm(unique)]
     pub username: String,
     pub credential_policy: serde_json::Value,
@@ -31,6 +32,7 @@ pub struct Model {
     pub ldap_object_uuid: Option<Uuid>,
     #[sea_orm(column_type = "Text", nullable)]
     pub allowed_ip_ranges: serde_json::Value,
+    pub provider: Option<ProviderId>,
 }
 
 impl Related<super::Role::Entity> for Entity {
@@ -146,9 +148,24 @@ impl RelationTrait for Relation {
 impl ActiveModelBehavior for ActiveModel {}
 
 impl Entity {
-    pub fn username_eq_ci(username: &str) -> impl IntoCondition {
-        Expr::expr(Func::lower(Expr::col(Column::Username))).eq(username.to_lowercase())
+    pub fn find_by_username(username: &str) -> Select<Self> {
+        // Imported here because `ExprTrait::is_null` shadows `serde_json::Value::is_null`.
+        use sea_orm::sea_query::ExprTrait;
+        Self::find().filter(
+            Expr::expr(Func::lower(Expr::col(Column::Username))).eq(username.to_lowercase()),
+        )
     }
+}
+
+/// Parse a user's allowed source ranges.
+///
+/// The column is read on every login (through `list_users`), so one entry that does not parse
+/// fails authentication for everyone. Every writer has to validate through this before storing.
+pub fn parse_allowed_ip_ranges(ranges: Vec<String>) -> Result<Vec<IpNet>, WarpgateError> {
+    ranges
+        .into_iter()
+        .map(|x| IpNet::from_str(&x).map_err(|_| WarpgateError::InvalidNetworkAddress(x)))
+        .collect()
 }
 
 impl TryFrom<Model> for User {
@@ -159,14 +176,7 @@ impl TryFrom<Model> for User {
             None
         } else {
             let ranges: Vec<String> = serde_json::from_value(model.allowed_ip_ranges)?;
-            Some(
-                ranges
-                    .into_iter()
-                    .map(|x| {
-                        IpNet::from_str(&x).map_err(|_| WarpgateError::InvalidNetworkAddress(x))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            )
+            Some(parse_allowed_ip_ranges(ranges)?)
         };
 
         Ok(Self {
@@ -236,29 +246,21 @@ impl Model {
             credentials,
         })
     }
-}
 
-impl TryFrom<User> for ActiveModel {
-    type Error = WarpgateError;
-
-    fn try_from(user: User) -> Result<Self, Self::Error> {
-        Ok(Self {
-            id: Set(user.id),
-            username: Set(user.username),
-            credential_policy: Set(serde_json::to_value(&user.credential_policy)?),
-            description: Set(user.description),
-            rate_limit_bytes_per_second: Set(user.rate_limit_bytes_per_second),
-            ldap_server_id: Set(None),
-            ldap_object_uuid: Set(None),
-            allowed_ip_ranges: Set(match user.allowed_ip_ranges {
-                Some(ranges) => serde_json::to_value(
-                    ranges
-                        .into_iter()
-                        .map(|x| x.to_string())
-                        .collect::<Vec<_>>(),
-                )?,
-                None => serde_json::Value::Null,
-            }),
-        })
+    pub async fn require_otp_in_policy(self, db: &DatabaseConnection) -> Result<(), WarpgateError> {
+        let details = self.load_details(db).await?;
+        let credential_policy = details
+            .inner
+            .credential_policy
+            .unwrap_or_default()
+            .upgrade_to_otp(&details.credentials);
+        ActiveModel {
+            id: Set(details.inner.id),
+            credential_policy: Set(serde_json::to_value(Some(credential_policy))?),
+            ..Default::default()
+        }
+        .update(db)
+        .await?;
+        Ok(())
     }
 }

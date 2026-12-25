@@ -1,38 +1,38 @@
 <script lang="ts">
+    import { faLock } from '@fortawesome/free-solid-svg-icons'
     import {
         Alert,
         Dropdown,
         DropdownItem,
         DropdownMenu,
         DropdownToggle,
+        Tooltip,
     } from '@sveltestrap/sveltestrap'
     import { api, type Target, type TargetGroup } from 'admin/lib/api'
-    import { autosave } from 'common/autosave'
+    import ManagedIcon from 'admin/lib/ManagedIcon.svelte'
+    import { targetAddress } from 'admin/lib/targetAddress'
     import CollapsibleGroupHeader from 'common/CollapsibleGroupHeader.svelte'
     import EmptyState from 'common/EmptyState.svelte'
     import { stringifyError } from 'common/errors'
     import GroupColorIcon from 'common/GroupColorIcon.svelte'
-    import { resolveGroup } from 'common/groups'
+    import { orderForGroupedList, resolveGroup } from 'common/groups'
+    import { uuid } from 'common/helpers'
     import ItemList, {
+        type Column,
         type LoadOptions,
         type PaginatedResponse,
     } from 'common/ItemList.svelte'
     import ListOverflowMenu from 'common/ListOverflowMenu.svelte'
-    import { TargetKind } from 'gateway/lib/api'
+    import { TARGET_KIND_LABELS } from 'common/targetKinds'
     import { compare as naturalCompareFactory } from 'natural-orderby'
     import { from, map, type Observable } from 'rxjs'
+    import Fa from 'svelte-fa'
     import { link } from 'svelte-spa-router'
-    import { firstBy } from 'thenby'
     import { adminPermissions } from '../../lib/store'
 
     let error: string | undefined = $state()
     let groups: TargetGroup[] = $state([])
     let selectedGroup: TargetGroup | undefined = $state()
-
-    const [collapsedGroups] = autosave<string[]>(
-        'admin-target-list:collapsed-groups',
-        [],
-    )
 
     const groupsPromise = api
         .listTargetGroups()
@@ -47,6 +47,38 @@
             groups = []
         })
 
+    const columns: Column<Target>[] = [
+        { id: 'name', cell: nameCell },
+        {
+            id: 'requiresAdminApproval',
+            label: 'Requires admin approval',
+            cell: requiresApprovalCell,
+        },
+        {
+            id: 'description',
+            label: 'Description',
+            cell: descriptionCell,
+            grow: true,
+            class: 'text-truncate text-muted small',
+        },
+        { id: 'spacer', spacer: true },
+        {
+            id: 'address',
+            label: 'Address',
+            hiddenByDefault: true,
+            cell: addressCell,
+            class: 'text-muted small font-monospace',
+        },
+        { id: 'spacer2', spacer: true },
+        { id: 'managed', label: 'Managed status', cell: managedCell },
+        {
+            id: 'kind',
+            label: 'Type',
+            cell: kindCell,
+            class: 'text-muted small text-end',
+        },
+    ]
+
     function getTargets(
         options: LoadOptions,
     ): Observable<PaginatedResponse<Target>> {
@@ -59,25 +91,14 @@
                 }),
             ]),
         ).pipe(
-            map(([_, targets]) => {
-                const natural = naturalCompareFactory()
-                const groupName = (target: Target) =>
-                    (
-                        groups.find(g => g.id === target.groupId)?.name ?? ''
-                    ).toLowerCase()
-
-                return targets.sort(
-                    firstBy((x: Target) => !x.groupId)
-                        // Natural sort between groups
-                        .thenBy((a: Target, b: Target) =>
-                            natural(groupName(a), groupName(b)),
-                        )
-                        // Natural sort within a group
-                        .thenBy((a, b) =>
-                            natural(a.name.toLowerCase(), b.name.toLowerCase()),
-                        ),
-                )
-            }),
+            map(([_, targets]) =>
+                orderForGroupedList(targets, options.search, {
+                    groupId: t => t.groupId,
+                    groupName: t =>
+                        groups.find(g => g.id === t.groupId)?.name ?? '',
+                    name: t => t.name,
+                }),
+            ),
             map(targets => ({
                 items: targets,
                 offset: 0,
@@ -90,6 +111,34 @@
         return resolveGroup(groups.find(g => g.id === target.groupId))
     }
 </script>
+
+{#snippet nameCell(target: Target)}
+    <strong>{target.name}</strong>
+{/snippet}
+
+{#snippet addressCell(target: Target)}
+    {targetAddress(target.options)}
+{/snippet}
+
+{#snippet descriptionCell(target: Target)}
+    {target.description}
+{/snippet}
+
+{#snippet managedCell(target: Target)}
+    <ManagedIcon provider={target.provider} />
+{/snippet}
+
+{#snippet kindCell(target: Target)}
+    {TARGET_KIND_LABELS[target.options.kind]}
+{/snippet}
+
+{#snippet requiresApprovalCell(target: Target)}
+    {const id = uuid()}
+    {#if target.requireApproval}
+        <Fa icon={faLock} {id}></Fa>
+        <Tooltip target={id} delay="500"> Requires admin approval </Tooltip>
+    {/if}
+{/snippet}
 
 <div>
     <div class="page-summary-bar">
@@ -126,7 +175,7 @@
             {/if}
             <a
                 class="btn btn-primary"
-                href="/config/targets/create"
+                href="/manage/targets/create"
                 class:disabled={!$adminPermissions.targetsCreate}
                 use:link
             >
@@ -142,13 +191,15 @@
     {#key selectedGroup}
         <ItemList
             load={getTargets}
+            {columns}
+            storageKey="admin-targets"
             showSearch={true}
             groupObject={groupInfoFromTarget}
             groupKey={group => group.id}
-            bind:collapsedGroups={$collapsedGroups}
+            virtual
         >
-            {#snippet header(_items, groupControls)}
-                <ListOverflowMenu {groupControls} />
+            {#snippet header(_items, groupControls, columnControls)}
+                <ListOverflowMenu {groupControls} {columnControls} />
             {/snippet}
             {#snippet empty()}
                 <EmptyState
@@ -159,59 +210,15 @@
             {#snippet groupHeader(group, state)}
                 <CollapsibleGroupHeader {group} {state} />
             {/snippet}
-            {#snippet item(target)}
+            {#snippet item(target, cells)}
                 <a
                     class="list-group-item list-group-item-action"
-                    href="/config/targets/{target.id}"
+                    href="/manage/targets/{target.id}"
                     use:link
                 >
-                    <div class="me-auto">
-                        <div class="d-flex align-items-center gap-2">
-                            <strong>
-                                {target.name}
-                            </strong>
-                        </div>
-                        {#if target.description}
-                            <small class="d-block text-muted"
-                                >{target.description}</small
-                            >
-                        {/if}
-                    </div>
-                    <small class="text-muted ms-auto">
-                        {#if target.options.kind === TargetKind.Http}
-                            HTTP
-                        {/if}
-                        {#if target.options.kind === TargetKind.MySql}
-                            MySQL
-                        {/if}
-                        {#if target.options.kind === TargetKind.Postgres}
-                            PostgreSQL
-                        {/if}
-                        {#if target.options.kind === TargetKind.Mongo}
-                            MongoDB
-                        {/if}
-                        {#if target.options.kind === TargetKind.Ssh}
-                            SSH
-                        {/if}
-                        {#if target.options.kind === TargetKind.Kubernetes}
-                            Kubernetes
-                        {/if}
-                        {#if target.options.kind === TargetKind.Vnc}
-                            VNC
-                        {/if}
-                        {#if target.options.kind === TargetKind.Rdp}
-                            RDP
-                        {/if}
-                    </small>
+                    {@render cells(target)}
                 </a>
             {/snippet}
         </ItemList>
     {/key}
 </div>
-
-<style lang="scss">
-    .list-group-item {
-        display: flex;
-        align-items: center;
-    }
-</style>

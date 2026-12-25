@@ -16,6 +16,9 @@
     import { firstBy } from 'thenby'
     import AccessRoleBadge from './AccessRoleBadge.svelte'
     import AdminRoleBadge from './AdminRoleBadge.svelte'
+    import ResourceChangeEntry, {
+        type ResourceChanged1,
+    } from './ResourceChangeEntry.svelte'
     import TargetBadge from './TargetBadge.svelte'
     import UserBadge from './UserBadge.svelte'
 
@@ -236,6 +239,7 @@
         grantee_username: string
         role_id: string
         role_name: string
+        expires_at?: string
     }
 
     interface AccessRoleRevoked1 {
@@ -291,17 +295,8 @@
         client_ip?: string
     }
 
-    interface CredentialCreated1 {
-        _type: 'CredentialCreated1'
-        credential_type: string
-        credential_name?: string
-        via: 'admin' | 'self-service'
-        user_id: string
-        username: string
-    }
-
-    interface CredentialDeleted1 {
-        _type: 'CredentialDeleted1'
+    interface CredentialChanged1 {
+        _type: keyof typeof credentialChangeWording
         credential_type: string
         credential_name?: string
         via: 'admin' | 'self-service'
@@ -395,17 +390,38 @@
         target_container?: string
         command: string
         tty: string
-        response_status: string
+        /** Absent if the cluster sent no response. */
+        response_status?: string
     }
 
-    interface KubernetesPodCreated1 extends KubernetesEvent {
-        _type: 'KubernetesPodCreated1'
+    /** Pod creation and pod update events have the same fields. */
+    interface KubernetesPodWrite extends KubernetesEvent {
         images: string
         node_name?: string
         host_pid: string
         host_network: string
         privileged: string
-        response_status: string
+        response_status?: string
+    }
+
+    interface KubernetesPodCreated1 extends KubernetesPodWrite {
+        _type: 'KubernetesPodCreated1'
+    }
+
+    interface KubernetesPodUpdated1 extends KubernetesPodWrite {
+        _type: 'KubernetesPodUpdated1'
+    }
+
+    interface KubernetesUnknownRequest1 extends Omit<KubernetesEvent, 'pod'> {
+        _type: 'KubernetesUnknownRequest1'
+        /** Absent for a request against the pod collection. */
+        pod?: string
+        method: string
+        path: string
+        content_type?: string
+        body_length: string
+        reason: string
+        response_status?: string
     }
 
     type RichLogEntry =
@@ -419,8 +435,7 @@
         | UserAuthenticationFailed1
         | TargetSessionStarted1
         | TargetSessionEnded1
-        | CredentialCreated1
-        | CredentialDeleted1
+        | CredentialChanged1
         | TicketCreated1
         | TicketDeleted1
         | WebApprovalBypassed1
@@ -430,6 +445,9 @@
         | KubernetesStreamRejected1
         | KubernetesDebugContainerCreated1
         | KubernetesPodCreated1
+        | KubernetesPodUpdated1
+        | KubernetesUnknownRequest1
+        | ResourceChanged1
 
     function richLogType(entry: LogEntry): string {
         return String(entry.values?._type ?? '').replace(/^"|"$/g, '')
@@ -447,6 +465,7 @@
         'TargetSessionStarted1',
         'TargetSessionEnded1',
         'CredentialCreated1',
+        'CredentialUpdated1',
         'CredentialDeleted1',
         'TicketCreated1',
         'TicketDeleted1',
@@ -456,7 +475,16 @@
         'KubernetesStreamRejected1',
         'KubernetesDebugContainerCreated1',
         'KubernetesPodCreated1',
+        'KubernetesPodUpdated1',
+        'KubernetesUnknownRequest1',
+        'ResourceChanged1',
     ])
+
+    const credentialChangeWording = {
+        CredentialCreated1: ['Added', 'for'],
+        CredentialUpdated1: ['Updated', 'of'],
+        CredentialDeleted1: ['Removed', 'from'],
+    } as const
 
     function parseRichLogEntry(entry: LogEntry): RichLogEntry | null {
         return richLogTypes.has(richLogType(entry))
@@ -578,11 +606,13 @@
                                 </div>
                                 <div class="session">
                                     {#if item.sessionId}
+                                        <!-- Short ID; the full one is in the tooltip -->
                                         <a
                                             href="/status/sessions/{item.sessionId}"
+                                            title={item.sessionId}
                                             use:link
                                         >
-                                            {item.sessionId}
+                                            {item.sessionId.slice(0, 8)}
                                         </a>
                                     {/if}
                                 </div>
@@ -600,8 +630,15 @@
                                             id={richEntry.grantee_id}
                                             name={richEntry.grantee_username}
                                         />
+                                        {#if richEntry.expires_at}
+                                            until
+                                            {stringifyDate(
+                                                new Date(richEntry.expires_at),
+                                            )}
+                                        {/if}
                                     </div>
-                                {:else if richEntry?._type === 'AccessRoleRevoked1'}
+                                {:else if richEntry?._type ===
+                                    'AccessRoleRevoked1'}
                                     <div class="rich-entry">
                                         Revoked
                                         <AccessRoleBadge
@@ -614,7 +651,8 @@
                                             name={richEntry.grantee_username}
                                         />
                                     </div>
-                                {:else if richEntry?._type === 'AdminRoleGranted1'}
+                                {:else if richEntry?._type ===
+                                    'AdminRoleGranted1'}
                                     <div class="rich-entry">
                                         Granted
                                         <AdminRoleBadge
@@ -627,7 +665,8 @@
                                             name={richEntry.grantee_username}
                                         />
                                     </div>
-                                {:else if richEntry?._type === 'AdminRoleRevoked1'}
+                                {:else if richEntry?._type ===
+                                    'AdminRoleRevoked1'}
                                     <div class="rich-entry">
                                         Revoked
                                         <AdminRoleBadge
@@ -656,7 +695,8 @@
                                             name={richEntry.username}
                                         />
                                     </div>
-                                {:else if richEntry?._type === 'UserAuthenticated1'}
+                                {:else if richEntry?._type ===
+                                    'UserAuthenticated1'}
                                     <div class="rich-entry">
                                         Authenticated
                                         <UserBadge
@@ -675,7 +715,8 @@
                                             >
                                         {/if}
                                     </div>
-                                {:else if richEntry?._type === 'UserAuthenticationFailed1'}
+                                {:else if richEntry?._type ===
+                                    'UserAuthenticationFailed1'}
                                     <div class="rich-entry auth-failed">
                                         <span class="event-label">
                                             Authentication failed
@@ -708,7 +749,8 @@
                                             >
                                         {/if}
                                     </div>
-                                {:else if richEntry?._type === 'TargetSessionStarted1'}
+                                {:else if richEntry?._type ===
+                                    'TargetSessionStarted1'}
                                     <div class="rich-entry">
                                         Target session started for
                                         <UserBadge
@@ -721,7 +763,8 @@
                                             name={richEntry.target_name}
                                         />
                                     </div>
-                                {:else if richEntry?._type === 'TargetSessionEnded1'}
+                                {:else if richEntry?._type ===
+                                    'TargetSessionEnded1'}
                                     <div class="rich-entry">
                                         Target session ended for
                                         <UserBadge
@@ -734,9 +777,16 @@
                                             name={richEntry.target_name}
                                         />
                                     </div>
-                                {:else if richEntry?._type === 'CredentialCreated1'}
+                                {:else if richEntry?._type ===
+                                    'CredentialCreated1' ||
+                                    richEntry?._type === 'CredentialUpdated1' ||
+                                    richEntry?._type === 'CredentialDeleted1'}
+                                    {@const [verb, preposition] =
+                                        credentialChangeWording[
+                                            richEntry._type
+                                        ]}
                                     <div class="rich-entry">
-                                        Added
+                                        {verb}
                                         {richEntry.credential_type}
                                         credential
                                         {#if richEntry.credential_name}
@@ -744,7 +794,7 @@
                                                 >{richEntry.credential_name}</strong
                                             >
                                         {/if}
-                                        for
+                                        {preposition}
                                         <UserBadge
                                             id={richEntry.user_id}
                                             name={richEntry.username}
@@ -755,26 +805,12 @@
                                             </span>
                                         {/if}
                                     </div>
-                                {:else if richEntry?._type === 'CredentialDeleted1'}
+                                {:else if richEntry?._type ===
+                                    'ResourceChanged1'}
                                     <div class="rich-entry">
-                                        Removed
-                                        {richEntry.credential_type}
-                                        credential
-                                        {#if richEntry.credential_name}
-                                            <strong
-                                                >{richEntry.credential_name}</strong
-                                            >
-                                        {/if}
-                                        from
-                                        <UserBadge
-                                            id={richEntry.user_id}
-                                            name={richEntry.username}
+                                        <ResourceChangeEntry
+                                            entry={richEntry}
                                         />
-                                        {#if richEntry.via === 'self-service'}
-                                            <span class="badge bg-secondary">
-                                                self-service
-                                            </span>
-                                        {/if}
                                     </div>
                                 {:else if richEntry?._type === 'TicketCreated1'}
                                     <div class="rich-entry">
@@ -790,7 +826,8 @@
                                         targeting
                                         <strong>{richEntry.target}</strong>
                                     </div>
-                                {:else if richEntry?._type === 'WebApprovalBypassed1'}
+                                {:else if richEntry?._type ===
+                                    'WebApprovalBypassed1'}
                                     <div class="rich-entry">
                                         Web approval bypassed for
                                         <UserBadge
@@ -800,7 +837,8 @@
                                         on
                                         <strong>{richEntry.target}</strong>
                                     </div>
-                                {:else if richEntry?._type === 'KubernetesExecStarted1'}
+                                {:else if richEntry?._type ===
+                                    'KubernetesExecStarted1'}
                                     <div class="rich-entry">
                                         <UserBadge
                                             id={richEntry.user_id}
@@ -829,7 +867,8 @@
                                             name={richEntry.target_name}
                                         />
                                     </div>
-                                {:else if richEntry?._type === 'KubernetesAttachStarted1'}
+                                {:else if richEntry?._type ===
+                                    'KubernetesAttachStarted1'}
                                     <div class="rich-entry">
                                         <UserBadge
                                             id={richEntry.user_id}
@@ -851,7 +890,8 @@
                                             name={richEntry.target_name}
                                         />
                                     </div>
-                                {:else if richEntry?._type === 'KubernetesPortForwardStarted1'}
+                                {:else if richEntry?._type ===
+                                    'KubernetesPortForwardStarted1'}
                                     <div class="rich-entry">
                                         <UserBadge
                                             id={richEntry.user_id}
@@ -877,7 +917,8 @@
                                             name={richEntry.target_name}
                                         />
                                     </div>
-                                {:else if richEntry?._type === 'KubernetesStreamRejected1'}
+                                {:else if richEntry?._type ===
+                                    'KubernetesStreamRejected1'}
                                     <div class="rich-entry">
                                         Cluster rejected
                                         <strong>{richEntry.subresource}</strong>
@@ -894,7 +935,8 @@
                                             {richEntry.status}
                                         </span>
                                     </div>
-                                {:else if richEntry?._type === 'KubernetesDebugContainerCreated1'}
+                                {:else if richEntry?._type ===
+                                    'KubernetesDebugContainerCreated1'}
                                     <div class="rich-entry">
                                         <UserBadge
                                             id={richEntry.user_id}
@@ -920,17 +962,27 @@
                                             name={richEntry.target_name}
                                         />
                                     </div>
-                                {:else if richEntry?._type === 'KubernetesPodCreated1'}
+                                {:else if richEntry?._type ===
+                                    'KubernetesPodCreated1' ||
+                                    richEntry?._type ===
+                                        'KubernetesPodUpdated1'}
                                     <div class="rich-entry">
                                         <UserBadge
                                             id={richEntry.user_id}
                                             name={richEntry.username}
                                         />
-                                        created pod
+                                        {richEntry._type ===
+                                        'KubernetesPodCreated1'
+                                            ? 'created'
+                                            : 'updated'}
+                                        pod
                                         <strong
                                             >{richEntry.namespace}/{richEntry.pod}</strong
                                         >
-                                        ({formatJsonList(richEntry.images, ', ')})
+                                        ({formatJsonList(
+                                            richEntry.images,
+                                            ', ',
+                                        ) || 'no images named'})
                                         {#if richEntry.node_name}
                                             on node
                                             <strong
@@ -957,12 +1009,55 @@
                                                 hostNetwork
                                             </span>
                                         {/if}
+                                        <span class="badge bg-secondary">
+                                            {richEntry.response_status ??
+                                                'no response'}
+                                        </span>
+                                    </div>
+                                {:else if richEntry?._type ===
+                                    'KubernetesUnknownRequest1'}
+                                    <div class="rich-entry">
+                                        <UserBadge
+                                            id={richEntry.user_id}
+                                            name={richEntry.username}
+                                        />
+                                        sent
+                                        <strong
+                                            >{richEntry.method}
+                                            {richEntry.path}</strong
+                                        >
+                                        with a body Warpgate could not read ({richEntry.content_type ??
+                                            'no content type'},
+                                        {richEntry.body_length}
+                                        bytes:
+                                        {richEntry.reason}) on
+                                        <TargetBadge
+                                            id={richEntry.target_id}
+                                            name={richEntry.target_name}
+                                        />
+                                        <span class="badge bg-warning">
+                                            not audited in detail
+                                        </span>
+                                        <span class="badge bg-secondary">
+                                            {richEntry.response_status ??
+                                                'no response'}
+                                        </span>
                                     </div>
                                 {:else}
                                     <span class="text">
                                         {item.text}
                                     </span>
-                                    {#each genericValues(item) as pair (pair[0])}
+                                    <!-- Generic rows hide `username`, which is the changed user here -->
+                                    {#if richLogType(item) ===
+                                        'UserLdapLinkChanged1'}
+                                        <UserBadge
+                                            id={String(item.values?.user_id)}
+                                            name={String(item.values?.username)}
+                                        />
+                                    {/if}
+                                    {#each genericValues(
+                                        item,
+                                    ) as pair (pair[0])}
                                         <span class="key-value">
                                             <span class="key">{pair[0]}:</span>
                                             <span class="value">{pair[1]}</span>
@@ -975,7 +1070,11 @@
                 {/each}
                 <div
                     class="virtual-spacer"
-                    style="height: {Math.max(0, $virtualizerStore.getTotalSize() - (virtualItems.at(-1)?.end ?? 0))}px"
+                    style="height: {Math.max(
+                        0,
+                        $virtualizerStore.getTotalSize() -
+                            (virtualItems.at(-1)?.end ?? 0),
+                    )}px"
                 ></div>
             </div>
             {#if !endReached}
@@ -983,11 +1082,16 @@
                     <div class="load-older-footer">
                         <IntersectionObserver
                             element={loadOlderButton}
-                            on:observe={event => {
-                            if (!loading && !error && event.detail.isIntersecting && !endReached) {
-                                loadOlder()
-                            }
-                        }}
+                            onobserve={entry => {
+                                if (
+                                    !loading &&
+                                    !error &&
+                                    entry.isIntersecting &&
+                                    !endReached
+                                ) {
+                                    loadOlder()
+                                }
+                            }}
                         >
                             <button
                                 type="button"
@@ -1076,7 +1180,7 @@
         white-space: nowrap;
 
         .timestamp {
-            opacity: .75;
+            color: var(--bs-secondary-color);
         }
 
         .content {
@@ -1096,7 +1200,7 @@
                 gap: .75rem;
 
                 .key {
-                    opacity: .5;
+                    color: var(--bs-secondary-color);
                     font-style: italic;
                 }
 

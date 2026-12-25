@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 
-use poem::http::StatusCode;
 use poem::session::Session;
 use poem::web::Data;
 use poem::web::websocket::WebSocket;
@@ -9,24 +8,22 @@ use poem_openapi::param::Query;
 use poem_openapi::payload::Json;
 use poem_openapi::{ApiResponse, OpenApi};
 use sea_orm::prelude::Expr;
-use sea_orm::sea_query::Func;
+use sea_orm::sea_query::{ExprTrait, Func};
 use sea_orm::{
     ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder,
     QuerySelect,
 };
-use tracing::warn;
 use warpgate_common::auth::ApprovalKind;
 use warpgate_common::{AdminPermission, WarpgateError};
 use warpgate_common_http::AuthenticatedRequestContext;
 use warpgate_core::cluster::{ClusterNotification, refresh_notification_stream};
 use warpgate_core::{
-    SessionApprovalRequestSnapshot, State, TargetSessionSnapshot, UserSessionSnapshot,
+    SessionApprovalRequestSnapshot, SessionsFilter, TargetSessionSnapshot, UserSessionSnapshot,
 };
 use warpgate_db_entities::{Node, SessionApprovalRequest, Target, TargetSession, UserSession};
 
+use super::AdminContext;
 use super::pagination::PaginatedResponse;
-use super::{AdminContext, ClusterOrAdminContext};
-use crate::api::cluster_proxy::fan_out_to_peers_expecting;
 use crate::api::common::require_admin_permission;
 
 pub struct Api;
@@ -101,30 +98,18 @@ impl Api {
     )]
     async fn api_close_all_sessions(
         &self,
-        admin: ClusterOrAdminContext,
+        admin: AdminContext,
         session: &Session,
-        req: &poem::Request,
     ) -> poem::Result<CloseAllSessionsResponse> {
         admin.require(AdminPermission::SessionsTerminate)?;
 
-        let intra_cluster = admin.is_intra_cluster_request();
-        if !intra_cluster {
-            // kill DB sessions before killing handles to avoid a race
-            UserSession::revoke_all(&admin.services().db)
-                .await
-                .map_err(poem::error::InternalServerError)?;
-        }
-
-        State::close_local_sessions(&admin.services().state, |_| true).await;
+        admin
+            .services()
+            .close_sessions(SessionsFilter::All)
+            .await
+            .map_err(poem::error::InternalServerError)?;
 
         session.purge();
-
-        if !intra_cluster {
-            for (node, status) in fan_out_to_peers_expecting(&admin, req, StatusCode::CREATED).await
-            {
-                warn!(%node, %status, "Failed to close sessions on a cluster node");
-            }
-        }
 
         Ok(CloseAllSessionsResponse::Ok)
     }
@@ -249,6 +234,7 @@ mod tests {
     use sea_orm::{ActiveModelTrait, Database};
     use time::OffsetDateTime;
     use uuid::Uuid;
+    use warpgate_common::{TargetId, UserId};
     use warpgate_db_entities::Parameters::{ConfigMigrationValues, set_config_migration_values};
     use warpgate_db_migrations::migrate_database;
 
@@ -264,7 +250,7 @@ mod tests {
         let parent = UserSession::ActiveModel {
             id: Set(parent_id),
             username: Set(Some("alice".into())),
-            user_id: Set(Some(Uuid::new_v4())),
+            user_id: Set(Some(UserId(Uuid::new_v4()))),
             remote_address: Set("127.0.0.1:22".into()),
             started: Set(OffsetDateTime::now_utc()),
             ended: Set(None),
@@ -281,7 +267,7 @@ mod tests {
                 id: Set(warpgate_common::TargetSessionId(Uuid::new_v4())),
                 user_session_id: Set(parent_id),
                 target_snapshot: Set(r#"{"name":"web"}"#.into()),
-                target_id: Set(Uuid::new_v4()),
+                target_id: Set(TargetId(Uuid::new_v4())),
                 started: Set(parent.started),
                 ended: Set(None),
                 ticket_id: Set(None),

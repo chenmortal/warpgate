@@ -4,6 +4,7 @@
   "type": "object",
   "properties": {
     "database_url": {
+      "description": "For SQLite, `sqlite:<directory>`: the database is\n`<directory>/db.sqlite3`, relative to the config file's directory.\nAs in any URL, write `%`, `?` and `#` in the path as `%25`, `%3F` and\n`%23`.",
       "type": "string",
       "default": "sqlite:data/db"
     },
@@ -26,7 +27,8 @@
         "proxy_protocol": false,
         "session_max_age": "30m",
         "sni_certificates": [],
-        "trust_x_forwarded_headers": false
+        "trust_x_forwarded_headers": false,
+        "user_api_token_allowed_endpoints": null
       }
     },
     "kubernetes": {
@@ -118,9 +120,7 @@
         "enable": false,
         "external_host": null,
         "external_port": null,
-        "host_key_verification": "prompt",
-        "inactivity_timeout": "5m",
-        "keepalive_interval": null,
+        "host_key_verification": null,
         "listen": "[::]:2222",
         "proxy_protocol": false
       }
@@ -204,7 +204,7 @@
           "default": "[::]:8888"
         },
         "proxy_protocol": {
-          "description": "Accept HAProxy PROXY protocol v1/v2 headers from the listener's peer.",
+          "description": "Accept HAProxy PROXY protocol v1/v2 headers from the listener's peer.\nOther cluster nodes connect directly and are exempt",
           "type": "boolean",
           "default": false
         },
@@ -222,6 +222,17 @@
         "trust_x_forwarded_headers": {
           "type": "boolean",
           "default": false
+        },
+        "user_api_token_allowed_endpoints": {
+          "description": "API endpoints allowed when using token auth. Each item is a \"<METHOD> <path>\".\n`<METHOD>` may be `*`. In `<path>`, `*` matches one segment and `**` any number.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string"
+          }
         }
       }
     },
@@ -353,7 +364,7 @@
           "default": false
         },
         "require_client_tls": {
-          "description": "Reject clients that connect without TLS. MongoDB clients send their\nWarpgate password with SASL PLAIN, i.e. in clear text unless the\nconnection is encrypted. When enabled (the default), a plaintext\nclient is refused at its first message, before it can send\ncredentials. Set to `false` to also accept plaintext clients.",
+          "description": "Reject clients that connect without TLS. MongoDB clients send their\nWarpgate password with SASL PLAIN, i.e. in clear text unless the\nconnection is encrypted. When enabled (the default), a plaintext client\nis refused at its first message with a TLS-required error. Drivers using\nspeculative authentication (`speculativeAuthenticate` in `hello`) may\nalready have sent credentials in that first message, so clients should\nalways enable TLS. Set to `false` to also accept plaintext clients.",
           "type": "boolean",
           "default": true
         }
@@ -561,19 +572,31 @@
         },
         "host_key_verification": {
           "description": "Only seeds the `ssh_host_key_verification` parameter when the database\nrow is first created; the admin UI owns the setting afterwards.",
-          "$ref": "#/$defs/SshHostKeyVerificationMode",
-          "default": "prompt"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SshHostKeyVerificationMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "inactivity_timeout": {
-          "type": "string",
-          "default": "5m"
-        },
-        "keepalive_interval": {
+          "description": "Deprecated: the `ssh_inactivity_timeout_seconds` parameter replaces\nit. Only seeds the parameter during the upgrade that adds it.",
           "type": [
             "string",
             "null"
           ],
-          "default": null
+          "deprecated": true
+        },
+        "keepalive_interval": {
+          "description": "Deprecated: the `ssh_keepalive_interval_seconds` parameter replaces\nit. Only seeds the parameter during the upgrade that adds it.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "deprecated": true
         },
         "keys": {
           "description": "Legacy directory for the SSH host keys (`host-ed25519`, `host-rsa`).\nIf set, key files are re-imported into the database, after which the option can be removed from the config.",
@@ -590,6 +613,14 @@
           "description": "Accept HAProxy PROXY protocol v1/v2 headers from the listener's peer.",
           "type": "boolean",
           "default": false
+        },
+        "target_handshake_timeout": {
+          "description": "Deprecated: the `ssh_target_handshake_timeout_seconds` parameter\nreplaces it. Only seeds the parameter during the upgrade that adds it.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "deprecated": true
         }
       }
     },
@@ -729,6 +760,7 @@
               }
             },
             "admin_role_mappings": {
+              "description": "Like role_mappings, for admin roles and the admin roles claim.",
               "type": [
                 "object",
                 "null"
@@ -749,10 +781,18 @@
             "client_secret": {
               "type": "string"
             },
+            "discovery_url": {
+              "description": "Full discovery document URL when it is hosted separately from the issuer.\nThe document and ID tokens must still match issuer_url exactly.\nKubernetes OIDC clients discover from issuer_url and ignore this",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "issuer_url": {
               "type": "string"
             },
             "role_mappings": {
+              "description": "Maps the groups in the roles claim to Warpgate role names. The\nmapped roles follow the claim: a login without it removes them.",
               "type": [
                 "object",
                 "null"
@@ -793,6 +833,21 @@
         }
       ]
     },
+    "SsoMatchBy": {
+      "description": "Which claim identifies a Warpgate user at this provider",
+      "oneOf": [
+        {
+          "description": "Match the `email` claim against the SSO credential's e-mail",
+          "type": "string",
+          "const": "email"
+        },
+        {
+          "description": "Match the `sub` claim against the subject of an SSO credential for this\nprovider. The `email` claim is not required",
+          "type": "string",
+          "const": "subject"
+        }
+      ]
+    },
     "SsoProviderConfig": {
       "type": "object",
       "properties": {
@@ -802,6 +857,11 @@
         },
         "default_credential_policy": {
           "description": "Default credential policy for auto-created users.\nKeys: \"http\", \"ssh\", \"mysql\", \"postgres\"\nValues: list of credential kinds e.g. [\"sso\"], [\"web\"], []"
+        },
+        "disable_local_logout": {
+          "description": "Disables \"log out from Warpgate\" functionality when the provider supports single logout",
+          "type": "boolean",
+          "default": false
         },
         "kubernetes": {
           "description": "kubectl OIDC parameters for generating a kubelogin kubeconfig.",
@@ -820,6 +880,10 @@
             "string",
             "null"
           ]
+        },
+        "match_by": {
+          "$ref": "#/$defs/SsoMatchBy",
+          "default": "email"
         },
         "name": {
           "type": "string"

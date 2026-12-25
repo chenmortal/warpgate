@@ -10,7 +10,7 @@ use tokio::net::TcpStream;
 use tracing::{debug, info};
 use warpgate_common::{DatabaseTargetAuth, SecretResolver, TargetMongoOptions};
 use warpgate_core::AdmittedTarget;
-use warpgate_tls::{MaybeTlsStream, TlsMode, configure_tls_connector};
+use warpgate_tls::{MaybeTlsStream, TlsMode};
 use wirebson::{Bson, Document};
 
 use crate::error::MongoError;
@@ -39,12 +39,7 @@ impl MongoClient {
         // TLS from the first byte or it does not, so any non-Disabled mode
         // means "connect with TLS".
         if target.tls.mode != TlsMode::Disabled {
-            let accept_invalid_certs = !target.tls.verify;
-            let accept_invalid_hostname = false; // ca + hostname verification
-            let client_config = Arc::new(
-                configure_tls_connector(accept_invalid_certs, accept_invalid_hostname, None)
-                    .await?,
-            );
+            let client_config = Arc::new(target.tls.client_config()?);
             let server_name = target
                 .host
                 .clone()
@@ -111,7 +106,7 @@ impl MongoClient {
         let (_, reply) = self.round_trip(hello).await?;
         let doc = reply_doc(&reply)?;
         require_ok(&doc, "hello")?;
-        self.replica_set_member = doc.get("setName").is_some();
+        self.replica_set_member = hello_reports_replica_set(&doc);
         debug!(
             replica_set_member = self.replica_set_member,
             "Target hello ok"
@@ -192,6 +187,11 @@ impl MongoClient {
     }
 }
 
+/// Whether a target's `hello` reply says it is a replica set member.
+fn hello_reports_replica_set(doc: &Document) -> bool {
+    matches!(doc.get("setName"), Some(Bson::String(_)))
+}
+
 /// Decodes an OP_MSG reply into an eager document.
 fn reply_doc(body: &MessageBody) -> Result<Document, MongoError> {
     match body {
@@ -255,4 +255,27 @@ fn binary_bson(bytes: Vec<u8>) -> Bson {
         subtype: BinarySubtype::Generic,
         bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hello_doc(set_name: Option<Bson>) -> Document {
+        let mut doc = Document::new();
+        doc.add("ok", 1.0_f64);
+        doc.add("isWritablePrimary", true);
+        if let Some(set_name) = set_name {
+            doc.add("setName", set_name);
+        }
+        doc
+    }
+
+    #[test]
+    fn set_name_marks_target_as_replica_set_member() {
+        assert!(hello_reports_replica_set(&hello_doc(Some(Bson::from(
+            "rs0"
+        )))));
+        assert!(!hello_reports_replica_set(&hello_doc(None)));
+    }
 }

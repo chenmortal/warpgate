@@ -198,6 +198,7 @@
 
     let commonSelectorUsername = $derived(makeCommonSelectorUsername(opts))
     let authHeader = $derived(`Authorization: Warpgate ${ticketSecret}`)
+    let xTicketHeader = $derived(`X-Warpgate-Ticket: ${ticketSecret}`)
     let kubeconfig = $derived(makeKubeconfig(opts))
     let oidcKubeconfig = $derived(makeOidcKubeconfig(opts))
     let exampleKubectlCommand = $derived(makeExampleKubectlCommand(opts))
@@ -242,9 +243,14 @@
     />
 
     {#if ticketSecret}
-        Alternatively, set the <code>Authorization</code> header when accessing
-        the URL:
+        Alternatively, set the <code>Authorization</code> or
+        <code>X-Warpgate-Ticket</code>
+        header when accessing the URL:
         <CopyableTextArea label="Authorization header" value={authHeader} />
+        <CopyableTextArea
+            label="X-Warpgate-Ticket header"
+            value={xTicketHeader}
+        />
     {/if}
 {/if}
 
@@ -367,7 +373,7 @@
                 <button
                     type="button"
                     class="nav-link {kubeconfigMode === 'oidc' ? 'active' : ''}"
-                    onclick={() => kubeconfigMode = 'oidc'}
+                    onclick={() => (kubeconfigMode = 'oidc')}
                 >
                     OIDC with kubelogin
                 </button>
@@ -375,8 +381,10 @@
             <li class="nav-item">
                 <button
                     type="button"
-                    class="nav-link {kubeconfigMode === 'certificate' ? 'active' : ''}"
-                    onclick={() => kubeconfigMode = 'certificate'}
+                    class="nav-link {kubeconfigMode === 'certificate'
+                        ? 'active'
+                        : ''}"
+                    onclick={() => (kubeconfigMode = 'certificate')}
                 >
                     Certificate authentication
                 </button>
@@ -431,11 +439,12 @@
                                     href="#"
                                     action
                                     class="list-group-item list-group-item-action d-flex align-items-center gap-3"
-                                    active={cert.credential.id === selectedCertId}
+                                    active={cert.credential.id ===
+                                        selectedCertId}
                                     onclick={e => {
-                                    e.preventDefault()
-                                    selectCertificate(cert.credential.id)
-                                }}
+                                        e.preventDefault()
+                                        selectCertificate(cert.credential.id)
+                                    }}
                                 >
                                     <Fa fw icon={faCertificate} />
                                     <div class="me-auto">
@@ -443,14 +452,16 @@
                                     </div>
                                     {#if cert.hasLocalKey}
                                         <Badge
-                                            id="cert-status-badge-{cert.credential.id}"
+                                            id="cert-status-badge-{cert
+                                                .credential.id}"
                                             color="success"
                                         >
                                             Key available
                                         </Badge>
                                     {:else}
                                         <Badge
-                                            id="cert-status-badge-{cert.credential.id}"
+                                            id="cert-status-badge-{cert
+                                                .credential.id}"
                                             color="warning"
                                         >
                                             No private key
@@ -482,11 +493,13 @@
 
                         {#if $serverInfo?.ownCredentialManagementAllowed}
                             <Button
-                                color={certificates.length > 0 ? 'secondary' : 'primary'}
+                                color={certificates.length > 0
+                                    ? 'secondary'
+                                    : 'primary'}
                                 class="d-flex w-100 text-center justify-content-center align-items-center gap-2 my-3"
                                 onclick={() => {
-                            issuingCertificate = true
-                        }}
+                                    issuingCertificate = true
+                                }}
                             >
                                 <Fa fw icon={faPlus} />
                                 <div>
@@ -552,7 +565,10 @@
         save={issueCertificate}
         username={username ?? ''}
         storeInBrowserByDefault={true}
-        onClose={() => { issuingCertificate = false; loadCertificates() }}
+        onClose={() => {
+            issuingCertificate = false
+            loadCertificates()
+        }}
     />
 {/if}
 

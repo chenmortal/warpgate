@@ -33,6 +33,7 @@
     import { formatDurationAsHumantime } from 'common/duration'
     import EmptyState from 'common/EmptyState.svelte'
     import { errorStatus, stringifyError } from 'common/errors'
+    import OnboardingHint from 'common/OnboardingHint.svelte'
     import RelativeDate from 'common/RelativeDate.svelte'
     import Fa from 'svelte-fa'
 
@@ -187,6 +188,11 @@
     <h1>requests</h1>
 </div>
 
+<OnboardingHint>
+    When your user requests a ticket or a just-in-time session approval, the
+    request will appear here.
+</OnboardingHint>
+
 {#if !canSeeSessions && !canManageTickets}
     <Alert color="warning">You have no permission to view requests.</Alert>
 {:else}
@@ -229,10 +235,10 @@
                                     <AsyncButton
                                         color="success"
                                         click={() =>
-                                        approveSession(
-                                            entry.session,
-                                            ApprovalScope.Target,
-                                        )}
+                                            approveSession(
+                                                entry.session,
+                                                ApprovalScope.Target,
+                                            )}
                                     >
                                         Approve for
                                         {formatDurationAsHumantime(
@@ -249,21 +255,24 @@
 
                                         <DropdownMenu end>
                                             <DropdownItem
-                                                onclick={() => approveSession(
-                                                    entry.session,
-                                                    ApprovalScope.AllTargets,
-                                                )}
+                                                onclick={() =>
+                                                    approveSession(
+                                                        entry.session,
+                                                        ApprovalScope.AllTargets,
+                                                    )}
                                             >
                                                 Approve for all targets for
                                                 {formatDurationAsHumantime(
-                                                    entry.session.cachingGraceSeconds,
+                                                    entry.session
+                                                        .cachingGraceSeconds,
                                                 )}
                                             </DropdownItem>
                                             <DropdownItem
-                                                onclick={() => approveSession(
-                                                    entry.session,
-                                                    ApprovalScope.Once,
-                                                )}
+                                                onclick={() =>
+                                                    approveSession(
+                                                        entry.session,
+                                                        ApprovalScope.Once,
+                                                    )}
                                             >
                                                 Approve this time only
                                             </DropdownItem>
@@ -273,10 +282,10 @@
                                     <AsyncButton
                                         color="success"
                                         click={() =>
-                                        approveSession(
-                                            entry.session,
-                                            ApprovalScope.Once,
-                                        )}
+                                            approveSession(
+                                                entry.session,
+                                                ApprovalScope.Once,
+                                            )}
                                     >
                                         Approve
                                     </AsyncButton>
@@ -294,13 +303,15 @@
                         <div>
                             <div>
                                 <strong>
-                                    {entry.ticket.username ?? entry.ticket.userId}
+                                    {entry.ticket.username ??
+                                        entry.ticket.userId}
                                 </strong>
                                 <span class="text-muted">
                                     needs a ticket for
                                 </span>
                                 <strong>
-                                    {entry.ticket.targetName ?? entry.ticket.targetId}
+                                    {entry.ticket.targetName ??
+                                        entry.ticket.targetId}
                                 </strong>
                             </div>
                             <div class="small text-muted">

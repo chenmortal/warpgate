@@ -32,11 +32,14 @@
     import { adminPermissions } from 'admin/lib/store'
     import AsyncButton from 'common/AsyncButton.svelte'
     import { stringifyError } from 'common/errors'
+    import { toLocalISO } from 'common/helpers'
     import Loadable from 'common/Loadable.svelte'
+    import OnboardingHint from 'common/OnboardingHint.svelte'
     import PageSummaryBar from 'common/PageSummaryBar.svelte'
     import RateLimitInput from 'common/RateLimitInput.svelte'
     import RelativeDate from 'common/RelativeDate.svelte'
     import StickyActionBar from 'common/StickyActionBar.svelte'
+    import { setCurrentSidebarSubtitle } from 'common/sidebarState.svelte'
     import { formatDistanceToNow } from 'date-fns'
     import { serverInfo } from 'gateway/lib/store'
     import { onDestroy, onMount } from 'svelte'
@@ -54,6 +57,7 @@
 
     let error: string | null = $state(null)
     let user: User | undefined = $state()
+    setCurrentSidebarSubtitle(() => user?.username)
     let allRoles: Role[] = $state([])
     let userRoles: UserRoleAssignmentResponse[] = $state([])
     let roleIsAllowed: Record<string, boolean> = $state({})
@@ -149,7 +153,7 @@
         }
         if (confirm(`Delete user ${user.username}?`)) {
             await api.deleteUser(user)
-            replace('/config/users')
+            replace('/manage/users')
         }
     }
 
@@ -188,14 +192,6 @@
         }
 
         userRoles = await api.getUserRoles(user)
-    }
-
-    function toLocalISO(date: Date): string {
-        const tzOffset = date.getTimezoneOffset() * 60000
-        const localISOTime = new Date(date.getTime() - tzOffset)
-            .toISOString()
-            .slice(0, -5)
-        return localISOTime
     }
 
     function nowLocalISO(): string {
@@ -347,7 +343,9 @@
                         {#if $serverInfo?.hasLdap}
                             <Dropdown class="mb-3">
                                 <DropdownToggle
-                                    color={user.ldapServerId ? 'info' : 'secondary'}
+                                    color={user.ldapServerId
+                                        ? 'info'
+                                        : 'secondary'}
                                     class="d-flex align-items-center gap-2"
                                 >
                                     {#if user.ldapServerId}
@@ -390,16 +388,33 @@
                 {/if}
 
                 <Section id="roles" title="Access roles">
+                    <OnboardingHint>
+                        <em>Access roles</em>
+                        decide which targets this user is allowed to access. Add
+                        the same access role to both the user and the target to
+                        grant access.
+                    </OnboardingHint>
+
                     <div class="list-group list-group-flush">
                         {#each allRoles as role (role.id)}
-                            {@const activeAssignment = userRoles.find(ur => ur.id === role.id && ur.isActive)}
-                            {@const expiredAssignment = userRoles.find(ur => ur.id === role.id && ur.isExpired)}
+                            {@const activeAssignment = userRoles.find(
+                                ur => ur.id === role.id && ur.isActive,
+                            )}
+                            {@const expiredAssignment = userRoles.find(
+                                ur => ur.id === role.id && ur.isExpired,
+                            )}
                             {@const isActive = !!activeAssignment}
-                            {@const isExpired = !!expiredAssignment && !isActive}
-                            {@const assignment = activeAssignment ?? expiredAssignment}
-                            {@const expiryStatus = assignment ? getExpiryStatus(assignment) : null}
+                            {@const isExpired =
+                                !!expiredAssignment && !isActive}
+                            {@const assignment =
+                                activeAssignment ?? expiredAssignment}
+                            {@const expiryStatus = assignment
+                                ? getExpiryStatus(assignment)
+                                : null}
                             <div
-                                class="list-group-item d-flex align-items-center justify-content-between {isExpired ? 'opacity-75' : ''}"
+                                class="list-group-item d-flex align-items-center justify-content-between {isExpired
+                                    ? 'opacity-75'
+                                    : ''}"
                             >
                                 <div class="d-flex align-items-center gap-3">
                                     <Input
@@ -411,7 +426,9 @@
                                     />
                                     <div>
                                         <div
-                                            class="{isExpired ? 'text-decoration-line-through text-muted' : ''}"
+                                            class="{isExpired
+                                                ? 'text-decoration-line-through text-muted'
+                                                : ''}"
                                         >
                                             {role.name}
                                         </div>
@@ -420,23 +437,29 @@
                                                 class="d-flex gap-2 align-items-center flex-wrap"
                                             >
                                                 <small
-                                                    class={expiryStatus?.class ?? ''}
+                                                    class={expiryStatus?.class ??
+                                                        ''}
                                                 >
                                                     {expiryStatus?.text ?? ''}
                                                 </small>
                                                 {#if activeAssignment.grantedAt}
                                                     <small
                                                         class="text-muted"
-                                                        title={new Date(activeAssignment.grantedAt).toLocaleString()}
+                                                        title={new Date(
+                                                            activeAssignment.grantedAt,
+                                                        ).toLocaleString()}
                                                     >
                                                         &bull;
                                                         <RelativeDate
-                                                            date={new Date(activeAssignment.grantedAt)}
+                                                            date={new Date(
+                                                                activeAssignment.grantedAt,
+                                                            )}
                                                         />
                                                     </small>
                                                 {/if}
                                             </div>
-                                        {:else if isExpired && expiredAssignment}
+                                        {:else if isExpired &&
+                                            expiredAssignment}
                                             <div
                                                 class="d-flex gap-2 align-items-center flex-wrap"
                                             >
@@ -467,7 +490,10 @@
                                         <Button
                                             id="options-button-{role.id}"
                                             color="link"
-                                            on:click={() => openExpiryModal(activeAssignment)}
+                                            on:click={() =>
+                                                openExpiryModal(
+                                                    activeAssignment,
+                                                )}
                                         >
                                             <Fa icon={faWrench} />
                                         </Button>
@@ -485,6 +511,13 @@
                 </Section>
 
                 <Section id="admin-roles" title="Admin roles">
+                    <OnboardingHint>
+                        Assigning an <em>Admin role</em>
+                        will give this user access to this admin area. The
+                        default <code>warpgate:admin</code> role gives full
+                        access, but you can create more limited roles.
+                    </OnboardingHint>
+
                     <div class="list-group list-group-flush">
                         {#each allAdminRoles as role (role.id)}
                             <label
@@ -575,7 +608,7 @@
 </style>
 
 <!-- Expiry Modal -->
-<Modal isOpen={showExpiryModal} toggle={() => showExpiryModal = false}>
+<Modal isOpen={showExpiryModal} toggle={() => (showExpiryModal = false)}>
     <ModalHeader> Edit assignment: {editingRole?.name} </ModalHeader>
     <ModalBody>
         <!-- Quick expiry presets -->
@@ -597,7 +630,9 @@
                     type="datetime-local"
                     bind:value={expiryDate}
                     min={nowLocalISO()}
-                    on:input={() => { selectedExpiryPreset = 'custom' }}
+                    on:input={() => {
+                        selectedExpiryPreset = 'custom'
+                    }}
                 />
             </FormGroup>
         {/if}
@@ -612,7 +647,7 @@
         <Button
             class="modal-button"
             color="secondary"
-            on:click={() => showExpiryModal = false}
+            on:click={() => (showExpiryModal = false)}
         >
             Cancel
         </Button>
